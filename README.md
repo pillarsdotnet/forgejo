@@ -23,7 +23,7 @@ replaces the vendored `golang.org/x/crypto` with the `Gerrit` change that
 `/usr/bin/forgejo`.
 
 **Installing the package does not deploy it.** `roles/forgejo` in
-`kubuntu_bootstrap_ansible` installs it and asserts the installed binary
+`bobbalisa_public` installs it and asserts the installed binary
 still reports an `mldsa` build string, but the running service keeps serving
 the binary it already started until it is restarted deliberately. That is
 not an oversight: the host that builds this package is the host that serves
@@ -200,7 +200,7 @@ trivy rootfs --scanners vuln debian/forgejo/usr/bin
 
 Nothing here deploys, and the host that builds the package is the host that
 serves the forge, so nothing here can. `roles/forgejo` in
-`kubuntu_bootstrap_ansible` installs it; restarting the service is a
+`bobbalisa_public` installs it; restarting the service is a
 separate, deliberate step. The procedure and the checks are in
 `.forgejo/OPERATING.md`.
 
