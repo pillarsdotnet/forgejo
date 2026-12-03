@@ -1,0 +1,38 @@
+forgejo (1:17.0.2+mldsa1-1) UNRELEASED; urgency=medium
+
+  * First packaged build. Forgejo 17.0.2 with one patch, so that an
+    ssh-mldsa44-ed25519 public key is accepted. The series version suffix
+    is added at build time by .forgejo/registry-upload and never
+    committed.
+  * Replaces the hand-built binary that has been running on racknerd since
+    2026-11-30 as 17.0.0+gitea-1.22.0.mldsa-pq1. That one was built in a
+    scratch directory which has since been cleaned, so nothing could
+    rebuild it; this package is that recipe, committed.
+  * Upstream moved on while it ran: 17.0.2 is two patch releases newer
+    than the 17.0.0 it was built from.
+  * The x/crypto replacement is Gerrit CL 848605 patchset 3, rebased on
+    master on 2026-12-02. Patchset 2, which the hand-built binary used,
+    regressed ssh/test.TestClientAuthDisconnect; patchset 3 does not --
+    ./ssh/, ./ssh/agent/ and ./ssh/test/ all pass against both OpenSSH
+    10.5p1 and 10.6p2, and the eight new composite tests pass.
+  * Patchset 3 also drops golang.org/x/crypto/openpgp, which GO-2026-5932
+    flags as unmaintained and unsafe by design and which the x/crypto
+    0.58.0 that Forgejo 17.0.2 vendors still ships. So the replacement
+    clears an advisory rather than adding one.
+  * One amd64 package serves noble, resolute and stonking rather than three
+    per-series builds of the same source. It is built on noble, the oldest
+    of them, and glibc is backward compatible, so it runs on the newer two;
+    dh_shlibdeps writes the floor into the dependencies, measured at
+    libc6 (>= 2.34). Upstream's static-executable target would make the
+    question moot and is not used: the static link alone needs 1.5 GB
+    resident, against a build that already peaks within 2% of the 2 GB a
+    job container on the runner is given.
+  * Go 1.27 is required for ML-DSA and only stonking carries it, so the
+    toolchain is pinned through GOTOOLCHAIN.
+  * The build refuses to finish unless the result actually accepts such a
+    key: debian/mldsa-check generates one and parses it through Forgejo's
+    own SSHNativeParsePublicKey. The failure this guards against is
+    silent -- a build that loses the patch starts and serves normally, and
+    only the post-quantum key stops working.
+
+ -- Robert August Vincent II (Bob) <pillarsdotnet@gmail.com>  Wed, 02 Dec 2026 12:00:00 -0500

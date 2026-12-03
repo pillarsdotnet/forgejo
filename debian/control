@@ -1,0 +1,45 @@
+Source: forgejo
+Section: devel
+Priority: optional
+Maintainer: Robert August Vincent II (Bob) <pillarsdotnet@gmail.com>
+Build-Depends:
+ ca-certificates,
+ curl,
+ debhelper-compat (= 13),
+ file,
+ git,
+ golang-go (>= 2:1.22~),
+ help2man,
+ libc6-dev,
+ patch,
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+Homepage: https://forgejo.org/
+
+Package: forgejo
+Architecture: amd64
+Depends:
+ git (>= 2.0),
+ ${misc:Depends},
+ ${shlibs:Depends},
+Recommends:
+ openssh-server,
+Conflicts: gitea
+Description: self-hosted git forge, with ML-DSA SSH key support
+ Forgejo is a self-hosted git forge: repository hosting, issues, pull
+ requests, Actions, and package registries, in one binary.
+ .
+ This build is not a repack of an upstream release. It carries one patch,
+ so that Forgejo accepts an ssh-mldsa44-ed25519 public key -- the hybrid
+ ML-DSA-44 and Ed25519 composite algorithm that OpenSSH 10.6 generates.
+ A release Forgejo rejects such a key with "unsupported key length
+ detection for type", and no app.ini setting admits it, because the type
+ switch that produces that error runs before the minimum-key-size lookup
+ any configuration could reach.
+ .
+ The composite algorithm comes from a golang.org/x/crypto change still
+ under review upstream, which the build substitutes for the released
+ x/crypto that Forgejo vendors; see debian/upstream-crypto-cl. The
+ package therefore carries an epoch, so that a plain forgejo package from
+ any other apt source can never present itself as an upgrade and silently
+ take the patch away.

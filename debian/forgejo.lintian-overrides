@@ -1,0 +1,11 @@
+# Shipped as built. The strip and dwz passes mangle a Go binary's DWARF
+# without making the package meaningfully smaller, so debian/rules skips
+# them; dh_shlibdeps still runs, so the dependencies are real.
+forgejo: unstripped-binary-or-object
+
+# Go does not build position-independent executables by default and upstream
+# ships none either. Passing -buildmode=pie through EXTRA_GOFLAGS is the lever
+# if this is ever wanted; it is left off deliberately rather than overlooked,
+# because it adds an external link step to a build that already has little
+# memory headroom on the host that runs it.
+forgejo: hardening-no-pie

@@ -1,0 +1,15 @@
+# Everything the build leaves behind. The tree is packaging only; the
+# source, the x/crypto checkout and the binary are all fetched or produced
+# by debian/rules.
+/build-src/
+/build-crypto/
+/forgejo
+/debian/forgejo.1
+/debian/.gocache/
+/debian/.gobuild/
+/debian/forgejo/
+/debian/files
+/debian/*.substvars
+/debian/*.debhelper
+/debian/debhelper-build-stamp
+/debian/forgejo-src-*.tar.gz

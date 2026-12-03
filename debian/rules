@@ -1,0 +1,223 @@
+#! /usr/bin/make -f
+# Build Forgejo from the upstream source release with one patch, so that it
+# accepts an ssh-mldsa44-ed25519 public key.
+#
+# Four things are pinned here, and all four are the point of the file:
+#   * the upstream source release and its checksum (debian/upstream-tarball);
+#   * the golang.org/x/crypto change that implements the composite algorithm,
+#     by immutable Gerrit ref and by commit (debian/upstream-crypto-cl);
+#   * the Go toolchain, through GOTOOLCHAIN, which the distribution's own go
+#     downloads and verifies against the checksum database. ML-DSA is in the
+#     standard library from Go 1.27, and of the three target series only
+#     stonking packages a 1.27, so this is not a nicety;
+#   * the version string the binary reports.
+#
+# The release tarball is used rather than a git clone of the tag because it
+# carries the built frontend assets, so no node toolchain is needed, and the
+# vendored Go modules, so the module set is upstream's own.
+include /usr/share/dpkg/pkg-info.mk
+
+# 17.0.2+mldsa1 -- the upstream release, plus this packaging's own revision
+# of the patch set against it.
+V = $(DEB_VERSION_UPSTREAM)
+
+PIN = sed -n 's/^$(1) //p' debian/$(2) | tr -d '[:space:]'
+UPSTREAM = $(shell $(call PIN,version,upstream-tarball))
+UPSTREAM_SHA256 = $(shell $(call PIN,sha256,upstream-tarball))
+CL_REF = $(shell $(call PIN,ref,upstream-crypto-cl))
+CL_COMMIT = $(shell $(call PIN,commit,upstream-crypto-cl))
+
+TARBALL = forgejo-src-$(UPSTREAM).tar.gz
+TARBALL_URL = https://codeberg.org/forgejo/forgejo/releases/download/v$(UPSTREAM)/$(TARBALL)
+CRYPTO_GIT = https://go.googlesource.com/crypto
+
+SRC = $(CURDIR)/build-src
+CRYPTO = $(CURDIR)/build-crypto
+
+# Go 1.27 or newer is required, not merely preferred: x/crypto's ML-DSA code
+# is behind a go1.27 build constraint, and under an older toolchain the
+# composite algorithm compiles to the "unsupported" stub instead. That is the
+# silent failure this whole package is built to avoid, so the toolchain is
+# pinned rather than taken from the series.
+GOTOOLCHAIN = go1.27.4
+
+# What the binary reports, and what the admin panel and the API show.
+#
+# IT MUST BE VALID SEMVER, WITH ONE "+" ONLY. Forgejo parses its own version
+# at startup to decide whether to migrate the database, and a second "+"
+# makes it die with "Failed to initialize ORM engine:
+# SetVersionStringWithEngine: Malformed version" before it binds a port.
+# Build metadata after the single "+" is dot-separated, hence the form below.
+GITEA_COMPATIBILITY = gitea-1.22.0
+FORGEJO_VERSION = $(UPSTREAM)+$(GITEA_COMPATIBILITY).mldsa-pq2
+
+# The modules whose released versions carry advisories. A Go binary carries
+# its whole module set, trivy reads it out, and the standing rule for
+# anything published from this tree is zero findings at any severity -- so
+# these are bumped past what Forgejo 17.0.2 pins.
+#
+# chi 5.3.2 is CVE-2026-114437: ClientIPFromXFF trusts an X-Forwarded-For
+# header on a direct connection, so a client can spoof its own address.
+# Forgejo does not mount that middleware, and the finding is not reachable
+# through it; 5.4.0 is the fix and is taken anyway.
+#
+# One entry, and the x/ modules are deliberately NOT listed beside it. The
+# substituted x/crypto requires x/sys 0.50.0 and x/text 0.44.0 where Forgejo
+# 17.0.2 pins 0.49.0 and 0.43.0, and minimal version selection raises both on
+# its own once the replacement is in place -- measured. Pinning them here as
+# well was worse than redundant: it produced a go.sum missing entries for
+# x/sync and x/mod, whose selected versions moved with them, and the build
+# then stopped with "missing go.sum entry for module providing package
+# golang.org/x/sync/errgroup". Let the resolver do it.
+GO_MODULE_PINS = github.com/go-chi/chi/v5@v5.4.0
+
+# bindata so the binary carries its own templates, public assets, options and
+# migrations and needs nothing unpacked beside it; sqlite because this
+# instance's database is SQLite; timetzdata so it does not depend on the
+# host's zoneinfo.
+TAGS = bindata timetzdata sqlite sqlite_unlock_notify
+
+# The module and build caches live under debian/ so that a build leaves the
+# tree as it found it; see override_dh_auto_clean.
+export GOPATH = $(CURDIR)/debian/.gocache
+export GOCACHE = $(CURDIR)/debian/.gobuild
+# -p=2 leaves CPU for the forge, which runs on the same four-core host that
+# builds this. It is NOT a memory setting: the build's peak is page cache
+# from the module and build caches rather than compiler heap, and -p barely
+# moves it. Dropping it would make a build faster and the forge slower while
+# one runs.
+export GOFLAGS = -mod=mod -p=2
+export GOTOOLCHAIN
+# Upstream's Makefile defaults GO to $(shell go env GOROOT)/bin/go, which
+# resolves at parse time and hides a toolchain download inside a $(shell).
+# Naming the command instead leaves the switch to GOTOOLCHAIN, per command.
+export GO = go
+# EXECUTABLE is deliberately left at upstream's default, "gitea". Setting it
+# to "forgejo" makes the Makefile's own `forgejo: $(EXECUTABLE)` rule become
+# `forgejo: forgejo`, whose recipe is `ln -f forgejo forgejo` -- so `make
+# backend` fails with a target cycle and a warning about overriding a recipe,
+# a minute into a build. The binary is renamed at install time instead.
+export FORGEJO_VERSION
+export TAGS
+# sccache or ccache in CC breaks the cgo step of the sqlite driver, and the
+# estate sets both; see README.md.
+export CC = cc
+export CXX = c++
+# Emptied, not left alone. dh exports the distribution's hardening flags in
+# LDFLAGS, upstream's Makefile appends its own -X settings to whatever is
+# there, and the Go linker is then handed C linker flags and stops with
+# "flag provided but not defined: -Wl,-Bsymbolic-functions". Go takes C
+# linker flags through CGO_LDFLAGS and -extldflags instead, so nothing is
+# lost by clearing this one.
+export LDFLAGS =
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	$(RM) -r $(SRC) $(CRYPTO)
+# ---------------------------------------------------------------- the source
+	curl -fsSL -o debian/$(TARBALL) $(TARBALL_URL)
+	echo "$(UPSTREAM_SHA256)  debian/$(TARBALL)" | sha256sum -c -
+	mkdir -p $(SRC)
+	tar -xzf debian/$(TARBALL) -C $(SRC) --strip-components=1 \
+	  forgejo-src-$(UPSTREAM)
+	$(RM) debian/$(TARBALL)
+	cd $(SRC) && for p in $$(grep -v '^#' $(CURDIR)/patches/forgejo/series); do \
+	  echo "applying $$p"; \
+	  patch -p1 --no-backup-if-mismatch -i $(CURDIR)/patches/forgejo/$$p; \
+	done
+# ------------------------------------------------------------ the x/crypto CL
+# A shallow fetch of the patchset ref, which is immutable, and then the
+# commit is asserted: a ref that changed under us fails the build rather
+# than quietly building something else. Gerrit answers --deepen on these
+# refs with HTTP 500, so the parent is not available here and the recorded
+# base commit in debian/upstream-crypto-cl is for reading the diff, not for
+# fetching.
+	mkdir -p $(CRYPTO)
+	cd $(CRYPTO) && git init -q . && git remote add origin $(CRYPTO_GIT) \
+	  && git fetch -q --depth 1 origin $(CL_REF) && git checkout -q FETCH_HEAD
+	cd $(CRYPTO) && test "$$(git rev-parse HEAD)" = "$(CL_COMMIT)" \
+	  || { echo "$(CL_REF) is not $(CL_COMMIT); see debian/upstream-crypto-cl" >&2; exit 1; }
+	$(RM) -r $(CRYPTO)/.git
+# The vendored x/crypto is replaced wholesale rather than patched in place.
+# The CL is written against master, which has drifted from the v0.58.0
+# Forgejo vendors -- six of its hunks do not apply there -- and master also
+# dropped golang.org/x/crypto/openpgp, which GO-2026-5932 is about and which
+# v0.58.0 still ships. So taking the whole tree both compiles and clears an
+# advisory, where backporting the hunks would do neither.
+# go mod tidy is REQUIRED, and cheap. go get alone writes a go.sum good
+# enough to build the binary, but "make generate-backend" runs
+# `go generate ./...`, which loads the test files too, and those reach
+# modules go get left without go.sum entries -- so generate fails after
+# writing all four bindata files, which reads like a bindata problem and is
+# not one. Measured: tidy takes 3.6 s at 55 MB peak RSS here. Its reputation
+# for being expensive is about the downloads it triggers, not about tidy.
+	cd $(SRC) && $(RM) -r vendor \
+	  && go mod edit -replace golang.org/x/crypto=$(CRYPTO) \
+	  && go get $(GO_MODULE_PINS) \
+	  && go mod tidy
+# ----------------------------------------------------------------- the build
+# An ordinary dynamic build, NOT upstream's static-executable target.
+#
+# One package still serves all three series, because glibc is backward
+# compatible and this builds on noble, the oldest of them. dh_shlibdeps works
+# out the floor and writes it into ${shlibs:Depends} -- measured at
+# libc6 (>= 2.34), which every target series clears with room to spare -- so
+# apt enforces the claim rather than this comment. Built on stonking instead,
+# the same source would produce a package that will not run on noble.
+#
+# Static would make the series question moot and is still not worth it here.
+# The static link alone needs 1.5 GB resident, measured, on a four-core host
+# with 4 GB that is also serving the forge this builds; the whole dynamic
+# build peaks at 2.06 GB against the runner's 2 GB job container and touches
+# 7 MB of swap doing it. The margin is thin either way and thinner static.
+#
+# Earlier revisions of this file claimed static could not link in the job
+# container at all. That was wrong, and the measurement behind it was taken
+# with the work tree on a tmpfs, where a Go module cache is unreclaimable
+# shmem that can only be swapped rather than ordinary reclaimable page cache.
+# Build on real disk before concluding anything about memory here.
+	cd $(SRC) && $(MAKE) backend
+	cd $(SRC) && ./gitea --version
+	cd $(SRC) && ./gitea --version | grep -qF '$(FORGEJO_VERSION)' \
+	  || { echo "the binary does not report $(FORGEJO_VERSION)" >&2; exit 1; }
+# Nothing but the C library and its usual companions. A build that picked up
+# a dependency on something the series happens to have installed would still
+# run here and fail on a host that lacks it.
+	cd $(SRC) && ldd ./gitea
+	cd $(SRC) && ldd ./gitea | grep -vqE 'libc\.so|libm\.so|libpthread\.so|libdl\.so|ld-linux|linux-vdso|statically linked' \
+	  && { echo "the binary links something unexpected; see ldd above" >&2; exit 1; } || true
+# ------------------------------------------------------------------ the proof
+# The build is pointless if the result does not accept the key, and a build
+# that has lost the patch looks healthy in every other way. See
+# debian/mldsa-check/main.go.
+	mkdir -p $(SRC)/contrib/mldsa-check
+	cp debian/mldsa-check/main.go $(SRC)/contrib/mldsa-check/main.go
+	cd $(SRC) && go run ./contrib/mldsa-check
+	cp $(SRC)/gitea $(CURDIR)/forgejo
+# Upstream ships no manual page. The version is given explicitly because
+# "forgejo --version" prints the whole build line, which help2man would
+# otherwise take for the page's title.
+	help2man --no-info --name 'self-hosted git forge' \
+		--version-string '$(V)' ./forgejo > debian/forgejo.1
+
+# Upstream's own suite needs a database, fixtures and a git identity, and is
+# not what this package verifies. What it verifies is the patch, and
+# debian/mldsa-check above does that against the same source tree the binary
+# came from.
+override_dh_auto_test:
+
+override_dh_auto_install:
+	install -D -m 0755 forgejo debian/forgejo/usr/bin/forgejo
+
+override_dh_auto_clean:
+	$(RM) forgejo debian/forgejo.1 debian/$(TARBALL)
+	chmod -R u+w debian/.gocache debian/.gobuild 2>/dev/null || true
+	$(RM) -r $(SRC) $(CRYPTO) debian/.gocache debian/.gobuild
+
+# Ship the binary as built: the strip and dwz passes mangle a Go binary's
+# DWARF without making the package smaller in any way that matters. Note
+# this does NOT disable dh_shlibdeps, which still runs and still writes the
+# libc floor the build relies on.
+override_dh_strip override_dh_dwz:

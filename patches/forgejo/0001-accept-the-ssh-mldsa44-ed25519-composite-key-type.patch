@@ -1,0 +1,51 @@
+Description: Accept ssh-mldsa44-ed25519 public keys
+ Forgejo refuses a public key whose algorithm its own type switch does not
+ name, and the switch runs BEFORE the MinimumKeySizes lookup. So an
+ [ssh.minimum_key_sizes] entry in app.ini cannot admit a new algorithm:
+ the key parses, then fails with "unsupported key length detection for
+ type: ssh-mldsa44-ed25519". The only configuration-only alternative is
+ MINIMUM_KEY_SIZE_CHECK = false, which drops the RSA-3071 floor and the
+ DSA rejection for every key on the instance. These two lines keep the
+ default policy and add one algorithm to it.
+ .
+ The composite algorithm itself comes from golang.org/x/crypto, where it
+ is still under review -- see debian/upstream-crypto-cl. Without that
+ replacement this patch does not compile: ssh.KeyAlgoMLDSA44Ed25519 does
+ not exist in a released x/crypto.
+ .
+ Only the composite algorithm is added. x/crypto also implements the pure
+ ML-DSA types (ssh-mldsa-44 and its siblings, draft-sfluhrer-ssh-mldsa),
+ which this switch rejects as well; no key here uses them and OpenSSH does
+ not implement them, so they are left alone deliberately.
+Author: Robert August Vincent II <pillarsdotnet@gmail.com>
+Forwarded: not-needed
+Last-Update: 2026-12-02
+Applies-To: forgejo-src-17.0.2
+
+--- a/models/asymkey/ssh_key_parse.go
++++ b/models/asymkey/ssh_key_parse.go
+@@ -260,6 +260,13 @@
+ 		return "ecdsa-sk", 256, nil
+ 	case ssh.KeyAlgoSKED25519:
+ 		return "ed25519-sk", 256, nil
++	case ssh.KeyAlgoMLDSA44Ed25519:
++		// ML-DSA-44 + Ed25519, the composite algorithm of
++		// draft-ietf-sshm-composite-sigs. Both halves are fixed size, so
++		// there is nothing to measure: the 256 is the Ed25519 half, which
++		// is the weaker of the two and so the one a minimum has to be
++		// stated against.
++		return "mldsa44-ed25519", 256, nil
+ 	}
+ 	return "", 0, fmt.Errorf("unsupported key length detection for type: %s", pkey.Type())
+ }
+--- a/modules/setting/ssh.go
++++ b/modules/setting/ssh.go
+@@ -61,7 +61,7 @@
+ 	ServerMACs:                    []string{"hmac-sha2-256-etm@openssh.com", "hmac-sha2-256", "hmac-sha1"},
+ 	KeygenPath:                    "",
+ 	MinimumKeySizeCheck:           true,
+-	MinimumKeySizes:               map[string]int{"ed25519": 256, "ed25519-sk": 256, "ecdsa": 256, "ecdsa-sk": 256, "rsa": 3071},
++	MinimumKeySizes:               map[string]int{"ed25519": 256, "ed25519-sk": 256, "ecdsa": 256, "ecdsa-sk": 256, "mldsa44-ed25519": 256, "rsa": 3071},
+ 	ServerHostKeys:                []string{"ssh/gitea.rsa", "ssh/gogs.rsa"},
+ 	AuthorizedKeysCommandTemplate: "{{.AppPath}} --config={{.CustomConf}} serv key-{{.Key.ID}}",
+ 	PerWriteTimeout:               PerWriteTimeout,

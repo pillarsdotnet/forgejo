@@ -1,0 +1,23 @@
+# The golang.org/x/crypto change that implements ssh-mldsa44-ed25519, and
+# which this package substitutes for the released x/crypto that Forgejo
+# vendors.
+#
+# NOT MERGED. Gerrit CL 848605, golang/go#82315: the proposal entered its
+# final comment period on 2026-12-02 with a "likely accept" from the
+# proposal review group, so this pin is temporary. Once it lands in a
+# released x/crypto, drop the replacement in debian/rules and pin the
+# release instead -- the Forgejo patch in patches/forgejo stays either way.
+#
+# A Gerrit patchset ref is immutable, so this is a reproducible pin even
+# though the CL is still moving: a new patchset gets a new ref and leaves
+# this one alone. The commit is asserted after the fetch, so a ref that
+# somehow changed under us fails the build rather than quietly building
+# something else. No copy of the diff is kept here: Gerrit owns it, and a
+# stale local copy of a moving change is worse than no copy.
+#
+# base is the master commit the patchset sits on. It is recorded for
+# rebasing and for reading the diff, and is not fetched by the build.
+ref refs/changes/05/848605/3
+commit a8db5483d5c7507dcca0a5d781e46cee2b8dc289
+base 4dc4fb521066771bf29f551e6bc3912493c58b7c
+patchset 3

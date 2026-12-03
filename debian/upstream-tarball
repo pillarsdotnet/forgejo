@@ -1,0 +1,11 @@
+# The Forgejo source release this package builds, and its checksum.
+#
+# The release tarball, not a git clone of the tag: it carries the built
+# frontend assets (public/assets) and the vendored Go modules, so the build
+# needs neither node nor npm. A clone would need "make frontend", which
+# means a node toolchain and an npm install on every build.
+#
+# Bumping Forgejo is an edit to these two lines, debian/changelog, and
+# whatever the patch in patches/forgejo needs to keep applying.
+version 17.0.2
+sha256 5b08f6c24819aeb62b80f2f50f989cfcdfde0a8887f66438cbf32b556b1b6efb
