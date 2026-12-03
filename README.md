@@ -22,12 +22,13 @@ replaces the vendored `golang.org/x/crypto` with the `Gerrit` change that
 1.27, proves the result accepts such a key, and installs it as
 `/usr/bin/forgejo`.
 
-**Installing the package does not deploy it.** The running service is
-`ExecStart=/usr/local/bin/forgejo`, written by `roles/forgejo` in
-`kubuntu_bootstrap_ansible`, which downloads an upstream release binary of
-its own. Adopting this package means changing that role. Until somebody
-does, this repository publishes a package nothing installs — see
-[Deploying it](#deploying-it).
+**Installing the package does not deploy it.** `roles/forgejo` in
+`kubuntu_bootstrap_ansible` installs it and asserts the installed binary
+still reports an `mldsa` build string, but the running service keeps serving
+the binary it already started until it is restarted deliberately. That is
+not an oversight: the host that builds this package is the host that serves
+the forge, so a job here can publish the next version and must not deploy
+it. Operating notes are in `.forgejo/OPERATING.md`, which is not mirrored.
 
 ## What the patch is, and why configuration cannot replace it
 
@@ -78,7 +79,7 @@ building something else. No copy of the diff is kept here — `Gerrit` owns it,
 and a stale local copy of a moving change is worse than none.
 
 **`Patchset` 2 carried a regression and `patchset` 3 does not.** `Patchset` 2,
-which the hand-built binary on `racknerd` was built from, failed
+which the earlier hand-built binary was built from, failed
 `ssh/test.TestClientAuthDisconnect` 3/3 where `master` passed 3/3. Measured
 again on 2026-12-02 against `patchset` 3: `./ssh/`, `./ssh/agent/` and
 `./ssh/test/` all pass, `TestClientAuthDisconnect` passes 3/3 against both
@@ -126,56 +127,48 @@ instead, the same source would produce a package that will not run on
 `noble`. `.forgejo/registry-upload` therefore carries no series matrix and no
 series suffix on the version.
 
-Upstream's `static-executable` target would make the series question moot and
-is still not used. The static link alone needs 1.5 GB resident, against a
-build that already peaks within 2% of what the runner allows; `libc6 (>=
-2.34)` buys the same portability for nothing.
+Upstream's `static-executable` target would make the series question moot
+and is still not used. The static link alone needs 1.5 GB resident, against
+a build that already peaks within 2% of the 2 GB its container is given;
+`libc6 (>= 2.34)` buys the same portability for nothing.
 
 The source release is used rather than a clone of the tag because it ships
 the frontend already built, so no node toolchain is involved. A clone would
 need `make frontend`, which means `npm install` on every build.
 
-## Build it on real disk, and watch the margin
+## Build it on real disk
 
-The build peaks at **2.06 GB** against the runner's 2 GB job container and
-touches 7 MB of swap getting there, in 3m18s. Measured on `ext4` in a
-container held to `--cpuset-cpus=0-3 --memory=2g`, which is what the runner
-passes. It fits, and not by much.
-
-**Do not build this from a tmpfs.** A Go module cache on `tmpfs` is
-`shmem` that the kernel cannot reclaim and can only swap, where the same cache on a real
-filesystem is ordinary page cache the kernel reclaims under pressure. The
-difference is not marginal: the identical recipe that peaks at 2.06 GB with
-7 MB of swap on `ext4` exhausts both the 2 GB container and all 2 GB of swap
-it is allowed, and is OOM-killed, when the work tree sits on `/tmp`. Every
-number in this section was wrong once for that reason. The runner's work directory
-on `racknerd` is `ext4`, so CI is fine; a scratch directory on a workstation
-may well not be.
-
-`-p=2` in `GOFLAGS` is there to leave CPU for the forge, which the same
-four-core host serves, and not to make the build fit. It barely moves the
-peak, because the peak is cache rather than compiler heap.
+**Do not build this from a tmpfs.** A Go module cache on `tmpfs` is `shmem`
+that the kernel cannot reclaim and can only swap, where the same cache on a
+real filesystem is ordinary page cache the kernel reclaims under pressure.
+The difference is not marginal: in a container limited to 2 GB, the identical
+recipe that peaks at 2.06 GB with 7 MB of swap on `ext4` exhausts both the
+limit and all 2 GB of swap it is allowed, and is OOM-killed, when the work
+tree sits on `/tmp`. Measure memory on real disk or do not measure it.
 
 `go mod tidy` is in `debian/rules` for the same reason it looks like it
 should not be. It is cheap — 3.6 s at 55 MB peak RSS, measured — and what
 is expensive is the module downloading that happens with or without it. It
 is also not optional: `go get` alone leaves a `go.sum` that builds the
 binary but not the test files, and `go generate ./...` loads those, so
-`generate-backend` fails _after_ writing all four `bindata` files. That reads
-like a `bindata` problem and is not one.
+`generate-backend` fails _after_ writing all four `bindata` files. That
+reads like a `bindata` problem and is not one.
 
-The real headroom question is not this build in isolation: it runs on a 4 GB
-box beside a forge with `MemoryMax=2G`, plus the estate's authoritative DNS
-and its mail. A cgroup bounds each of them and nothing bounds the sum.
+`-p=2` in `GOFLAGS` leaves CPU for other work on the build host. It is not a
+memory setting: the peak is cache rather than compiler heap, and `-p` barely
+moves it.
+
+The CI job's own margin, and the host it runs on, are in
+`.forgejo/OPERATING.md`.
 
 ## The version carries an epoch
 
-`1:17.0.2+mldsa1-1~ppa1`. The epoch is there because `racknerd` has
-`deb.griffo.io` enabled, which publishes its own `forgejo` package — 15.0.12
-today. Without an epoch, the day that repository ships a `Forgejo` newer
-than this one, apt takes it as an ordinary upgrade, the patch goes away, and
-the symptom is the silent one above. An epoch means no `forgejo` package without an
-epoch, from anywhere, can present itself as an upgrade.
+`1:17.0.2+mldsa1-1~ppa1`. The epoch is there because the host that runs this
+`Forgejo` also has a third-party apt source enabled that publishes its own
+`forgejo` package. Without an epoch, the day that source ships a `Forgejo`
+newer than this one, apt takes it as an ordinary upgrade, the patch goes
+away, and the symptom is the silent one above. An epoch means no `forgejo`
+package without an epoch, from anywhere, can present itself as an upgrade.
 
 The `+mldsa1` is this packaging's own revision of the patch set against an
 unchanged upstream. Bump it when the patch changes but `Forgejo` has not.
@@ -205,25 +198,11 @@ trivy rootfs --scanners vuln debian/forgejo/usr/bin
 
 ## Deploying it
 
-Nothing here deploys. `roles/forgejo` in `kubuntu_bootstrap_ansible`
-downloads an upstream release binary to `/usr/local/bin/forgejo` with
-`force: false`, and the unit it writes runs that path. Adopting this package
-means pointing `forgejo_binary` at `/usr/bin/forgejo` and replacing that
-`get_url` task with the package — and, on `racknerd`, deciding what to do
-about the `deb.griffo.io` source, which the epoch neutralises but does not
-remove.
-
-The order matters, because the forge hosts the registry that holds its own
-next version. Install the package first and confirm `forgejo --version`
-reports the `mldsa-pq2` string; only then restart the service. The binary it
-replaces should be kept until the key has been proved to work, which is what
-`/usr/local/bin/forgejo.bak-20261130-225657` is on `racknerd` now.
-
-Verify a deploy with: the service active, `/` → 303, `/api/v1/version` →
-200, the Debian registry's `dists/stonking/Release` → 200, and a git clone
-over SSH with the post-quantum key. **Pin DNS when verifying**
-(`curl --resolve`): a transient resolver failure once made every name-based
-check read as an outage and aborted a deploy that was in fact fine.
+Nothing here deploys, and the host that builds the package is the host that
+serves the forge, so nothing here can. `roles/forgejo` in
+`kubuntu_bootstrap_ansible` installs it; restarting the service is a
+separate, deliberate step. The procedure and the checks are in
+`.forgejo/OPERATING.md`.
 
 ## Licence
 
