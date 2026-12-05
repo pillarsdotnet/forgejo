@@ -3,20 +3,22 @@ Copyright (c) 2026 Robert August Vincent II <pillarsdotnet@gmail.com>
 Co-author: Claude Code.
 -->
 
-# `Forgejo`, patched to accept a post-quantum SSH key
+# `Forgejo`, patched for a post-quantum SSH key and a quiet runner
 
 This repository builds the `Forgejo` that `forgejo.bobbalisa.org` runs: the
-current upstream release, plus one patch so that it accepts the estate key
+current upstream release, plus two patches. The first accepts the estate key
 `id_pillarsdotnet`, which is an `ssh-mldsa44-ed25519` key — the hybrid
-ML-DSA-44 and Ed25519 composite algorithm that OpenSSH 10.6 generates. A
+ML-DSA-44 and Ed25519 composite algorithm that OpenSSH 10.6 generates; a
 release `Forgejo` rejects such a key and no `app.ini` setting admits it. The
-result is a Debian package in the
+second holds a runner's task request open until there is a job for it,
+instead of answering "nothing to do" at once. The result is a Debian package
+in the
 [package registry](https://forgejo.bobbalisa.org/pillarsdotnet/-/packages),
 built by `.forgejo/workflows/registry.yml` on every push that changes
 `debian/changelog`.
 
 `debian/rules` downloads the source release that `debian/upstream-tarball`
-names and checks its `sha256`, applies the patch in `patches/forgejo`,
+names and checks its `sha256`, applies the patches in `patches/forgejo`,
 replaces the vendored `golang.org/x/crypto` with the `Gerrit` change that
 `debian/upstream-crypto-cl` pins, builds with a `GOTOOLCHAIN` pinned to Go
 1.27, proves the result accepts such a key, and installs it as
@@ -30,9 +32,9 @@ not an oversight: the host that builds this package is the host that serves
 the forge, so a job here can publish the next version and must not deploy
 it. Operating notes are in `.forgejo/OPERATING.md`, which is not mirrored.
 
-## What the patch is, and why configuration cannot replace it
+## What the key patch is, and why configuration cannot replace it
 
-Two lines, in `patches/forgejo`:
+Two lines, in `patches/forgejo/0001`:
 
 - `models/asymkey/ssh_key_parse.go` gets a `case ssh.KeyAlgoMLDSA44Ed25519`
   returning `"mldsa44-ed25519", 256`.
@@ -52,6 +54,45 @@ Only the composite algorithm is added. `x/crypto` also implements the pure
 ML-DSA types from `draft-sfluhrer-ssh-mldsa`, which that switch rejects as
 well; no key here uses them, OpenSSH does not implement them, and they are
 left alone on purpose.
+
+## What the long-poll patch is, and what it costs
+
+Nothing in `Forgejo` pushes a job to a runner: every job starts because a
+runner asked for one. So the runner's `fetch_interval` is both the latency of
+starting a job and the whole cost of an idle runner — 8640 requests a day at
+the 10s interval this estate sets, every one of them answered with a 200
+saying there is no work.
+
+`patches/forgejo/0002` holds the request instead. With `[actions]`
+`FETCH_TASK_WAIT_TIMEOUT` set, `FetchTask` subscribes to the tasks-version
+scopes the runner polls on and waits, rather than answering at once. The
+signal already existed: `IncreaseTaskVersion` is called wherever a job
+becomes runnable and writes exactly the global, owner and repository rows a
+runner reads, so the patch adds a waiter registry beside that counter and
+publishes to it once the transaction commits. Assignment is untouched, which
+is what makes the notification safe to lose: a job is still claimed by the
+optimistic `UPDATE ... WHERE task_id = 0` that was always there, and a wait
+nobody wakes expires and answers exactly as `Forgejo` does without it.
+
+It is a held HTTP request on the `Connect` RPC that is already there, so no
+protocol change, nothing in `actions-proto` to move, and nothing for a runner
+to implement. **It is off unless configured**: the default is zero, so
+installing the package changes no behaviour until `app.ini` says otherwise.
+
+Two numbers bound the value. It must be shorter than the runner's
+`fetch_timeout`, or the runner abandons a request the forge is still holding,
+and shorter than the read timeout of whatever proxies the forge — `nginx`
+defaults `proxy_read_timeout` to 60s. Against the 30s `fetch_timeout` this
+estate sets, 25s leaves margin for both.
+
+Upstream has wanted this since 2024 and does not have it. The tracking issue
+is [forgejo#3998](https://codeberg.org/forgejo/forgejo/issues/3998); the one
+attempt at it,
+[forgejo!3217](https://codeberg.org/forgejo/forgejo/pulls/3217), was closed
+unmerged in June 2024 with its branch deleted, leaving three questions open
+— shutdown, a hard iteration limit, and channel lifetime. The patch answers
+all three, and is written to be sent upstream rather than kept local:
+default off, no protocol change, tests included.
 
 ## The `x/crypto` change is not merged
 
@@ -170,8 +211,9 @@ newer than this one, apt takes it as an ordinary upgrade, the patch goes
 away, and the symptom is the silent one above. An epoch means no `forgejo`
 package without an epoch, from anywhere, can present itself as an upgrade.
 
-The `+mldsa1` is this packaging's own revision of the patch set against an
-unchanged upstream. Bump it when the patch changes but `Forgejo` has not.
+The `+mldsa2` is this packaging's own revision of the patch set against an
+unchanged upstream. Bump it when the patch set changes but `Forgejo` has not,
+which is what adding the long-poll patch did.
 
 ## Taking a new upstream release
 
@@ -181,12 +223,13 @@ Three files, then a build:
 v=17.0.3   # the new upstream release
 curl -fsS "https://codeberg.org/forgejo/forgejo/releases/download/v$v/forgejo-src-$v.tar.gz.sha256"
 # put the version and that sha256 in debian/upstream-tarball
-dch -v "1:$v+mldsa1-1" -D UNRELEASED "Build the upstream $v release."
+dch -v "1:$v+mldsa2-1" -D UNRELEASED "Build the upstream $v release."
 dpkg-buildpackage -b -us -uc
 ```
 
-The patch is two hunks in two files and will usually apply untouched; when
-it does not, `patch` says so and the build stops. Check `GITEA_COMPATIBILITY`
+The key patch is two hunks in two files and will usually apply untouched;
+the long-poll patch is larger and touches `FetchTask`, which upstream does
+change. When either does not apply, `patch` says so and the build stops. Check `GITEA_COMPATIBILITY`
 in the release's own `Makefile` against the one in `debian/rules` — it is
 part of the version string the binary reports. Scan afterwards, because a new
 upstream release or a new toolchain can add an advisory as easily as clear

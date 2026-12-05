@@ -1,0 +1,825 @@
+Description: Hold FetchTask open until a job is available
+ Nothing in Forgejo pushes a job to a runner: every job starts because a
+ runner asked for one. So the runner's fetch_interval is the whole latency
+ of starting a job, and the whole cost of an idle runner - at the shipped
+ 2s interval, 43200 requests a day per runner, each answered with a 200
+ saying there is nothing to do, and up to 2s before a job begins.
+ .
+ This holds the request instead. With [actions] FETCH_TASK_WAIT_TIMEOUT set,
+ FetchTask subscribes to the tasks-version scopes the runner polls on, and
+ waits rather than answering "nothing to do" at once. The signal already
+ existed: IncreaseTaskVersion is called wherever a job becomes runnable - on
+ insert with a waiting job, when a job returns to waiting as a dependency
+ finishes, and when a concurrency group frees up - and it writes exactly the
+ global, owner and repository rows a runner reads. The patch adds a waiter
+ registry beside that counter, publishes to it after the transaction commits,
+ and waits on it in FetchTask.
+ .
+ It is a held HTTP request on the existing Connect RPC, not a new transport.
+ There is no protocol change, so no change to actions-proto and nothing for a
+ runner to implement: an older runner sends the same request and receives the
+ same answer, only later. Websockets and a message broker were both considered
+ and rejected - each adds a second protocol, a second authentication path and
+ (for a broker) an operational dependency, to carry a hint the database
+ already owns.
+ .
+ Nothing here is load-bearing for correctness. Assignment stays the existing
+ optimistic claim - UPDATE ... WHERE task_id = 0, with the loser treated as
+ "no task" - so a notification that is late, duplicated or lost costs a query
+ and never a wrong answer, and a wait that is never woken expires and answers
+ exactly as an unpatched Forgejo does. The default is zero, which disables the
+ wait entirely.
+ .
+ Three things the earlier attempt (forgejo/forgejo!3217, closed unmerged in
+ June 2024 with its branch deleted) listed as open are settled here:
+ .
+  * Shutdown. The wait selects on graceful.GetManager().IsShutdown() and
+    answers immediately, so a restart does not hang on held requests.
+  * A hard iteration limit. One hold queries the database at most
+    maxFetchTaskQueries times however often the version moves, then answers
+    with the version it last saw and leaves the client polling.
+  * Channel lifetime. One buffered channel per held request, dropped by a
+    defer on every return path, with the scope's map entry removed when its
+    last waiter leaves.
+ .
+ A woken request that finds nothing pickable goes back to waiting rather than
+ answering, because the version moves for every job in its scope and most
+ belong to another runner: answering each time would hand the client an empty
+ response and have it ask again at once, which is the busy loop this removes.
+ .
+ FETCH_TASK_WAIT_TIMEOUT must be shorter than the runner's fetch_timeout, and
+ shorter than the read timeout of any reverse proxy in front of Forgejo -
+ nginx defaults proxy_read_timeout to 60s. app.example.ini says so.
+ .
+ Only FetchTask waits. FetchSingleTask is left answering immediately,
+ deliberately: it is the ephemeral-runner path, and one mechanism proving
+ itself first is worth more than two landing together.
+ .
+ Tests: the registry is covered directly, including that it wakes the same
+ scopes IncreaseTaskVersion writes and no others, that a second notification
+ is coalesced, that unsubscribing drops the map entry, and a 96-goroutine
+ stress run that asserts no subscription leaks. FetchTask is covered against
+ the fixture database for an immediate answer when disabled, a held answer
+ when there is no work, a re-query when the version moves, the query cap, and
+ a cancelled client. The claim path itself is unchanged and untested here;
+ nothing in the fixtures is pickable by the fixture runner.
+ .
+ Both packages pass under -race. On a distribution whose Go defaults a cgo
+ build to a position independent executable, that needs
+ "-buildmode=exe -ldflags '-extldflags=-no-pie'": ThreadSanitizer's amd64
+ layout expects the executable at low fixed addresses and fails to map its
+ shadow otherwise, which is a property of the toolchain and not of this patch.
+Author: Robert August Vincent II <pillarsdotnet@gmail.com>
+Co-author: Claude Code.
+Forwarded: not-yet
+Last-Update: 2026-12-05
+Applies-To: forgejo-src-17.0.2
+
+--- a/custom/conf/app.example.ini
++++ b/custom/conf/app.example.ini
+@@ -2853,6 +2853,12 @@
+ ;LOG_COMPRESSION = zstd
+ ;; Default artifact retention time in days. Artifacts could have their own retention periods by setting the `retention-days` option in `actions/upload-artifact` step.
+ ;ARTIFACT_RETENTION_DAYS = 90
++;; How long FetchTask holds a request open when there is no work for the runner, instead of answering "nothing to do" at once.
++;; Zero, the default, keeps the old behaviour: the answer is immediate and the runner's own fetch_interval decides how soon a job starts.
++;; A non-zero value must be shorter than the runner's fetch_timeout, or the runner gives up on a request Forgejo is still holding.
++;; It must also be shorter than the read timeout of any reverse proxy in front of Forgejo (nginx proxy_read_timeout defaults to 60s).
++;; A held request costs a goroutine and a connection per idle runner, and saves one request per runner per fetch_interval.
++;FETCH_TASK_WAIT_TIMEOUT = 0
+ ;; Timeout to stop the task which have running status, but haven't been updated for a long time
+ ;ZOMBIE_TASK_TIMEOUT = 10m
+ ;; Timeout to stop the tasks which have running status and continuous updates, but don't end for a long time
+--- a/models/actions/tasks_version.go
++++ b/models/actions/tasks_version.go
+@@ -101,5 +101,14 @@
+ 		}
+ 	}
+ 
+-	return committer.Commit()
++	if err := committer.Commit(); err != nil {
++		return err
++	}
++
++	// After the commit, never before it: a runner woken while this
++	// transaction is still open queries the version it was told had moved and
++	// sees the old one. See taskWakeDelay for the rest of that window.
++	notifyTasksVersion(ownerID, repoID)
++
++	return nil
+ }
+--- a/models/actions/tasks_version_wake.go
++++ b/models/actions/tasks_version_wake.go
+@@ -0,0 +1,115 @@
++// Copyright 2026 The Forgejo Authors. All rights reserved.
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++package actions
++
++import (
++	"sync"
++	"time"
++)
++
++// taskWakeDelay is how long a notification is held back before delivery.
++//
++// IncreaseTaskVersion runs inside a transaction and models/db offers no
++// commit hook to hang this off, so a notification delivered the instant the
++// counter moves can reach a waiter before the rows it is about are visible to
++// another transaction. The waiter would query, find nothing, and go back to
++// sleep having spent its wake-up.
++//
++// Delivering a few milliseconds late closes that window without making the
++// notification load-bearing. Nothing here is required for correctness: a
++// waiter woken too early waits again, and a waiter never woken at all returns
++// when its own deadline expires, which is what an unpatched Forgejo does on
++// every poll.
++const taskWakeDelay = 50 * time.Millisecond
++
++// tasksVersionScope identifies one row of action_tasks_version: global
++// (0, 0), an owner (ownerID, 0), or a repository (0, repoID). It is the key a
++// runner polls on, so it is the key a runner waits on.
++type tasksVersionScope struct {
++	ownerID int64
++	repoID  int64
++}
++
++var tasksVersionWaiters = struct {
++	sync.Mutex
++	scopes map[tasksVersionScope]map[chan struct{}]struct{}
++}{
++	scopes: make(map[tasksVersionScope]map[chan struct{}]struct{}),
++}
++
++// SubscribeTasksVersion returns a channel that receives a value when the
++// version for this scope may have moved, and a function that unsubscribes it.
++// The caller must call that function.
++//
++// Subscribe BEFORE querying the version, not after. A subscription taken
++// afterwards misses anything that happened in between, which is the one way
++// this mechanism can lose a job for as long as a whole wait.
++//
++// The channel is buffered and sent to without blocking, so a notification
++// arriving while the subscriber is busy is coalesced rather than lost, and a
++// subscriber that has stopped reading cannot stall whoever is publishing.
++func SubscribeTasksVersion(ownerID, repoID int64) (<-chan struct{}, func()) {
++	ch := make(chan struct{}, 1)
++	scope := tasksVersionScope{ownerID: ownerID, repoID: repoID}
++
++	tasksVersionWaiters.Lock()
++	defer tasksVersionWaiters.Unlock()
++
++	if tasksVersionWaiters.scopes[scope] == nil {
++		tasksVersionWaiters.scopes[scope] = make(map[chan struct{}]struct{})
++	}
++	tasksVersionWaiters.scopes[scope][ch] = struct{}{}
++
++	return ch, func() {
++		tasksVersionWaiters.Lock()
++		defer tasksVersionWaiters.Unlock()
++
++		chans, ok := tasksVersionWaiters.scopes[scope]
++		if !ok {
++			return
++		}
++		delete(chans, ch)
++		if len(chans) == 0 {
++			// Dropped rather than left empty, so an instance with many
++			// short-lived repository runners does not accumulate a map entry
++			// per repository for the lifetime of the process.
++			delete(tasksVersionWaiters.scopes, scope)
++		}
++	}
++}
++
++// notifyTasksVersion wakes the runners waiting on the scopes that
++// IncreaseTaskVersion just moved - exactly the rows it writes, in the same
++// order of precedence. A change to one must be a change to the other.
++func notifyTasksVersion(ownerID, repoID int64) {
++	scopes := make([]tasksVersionScope, 0, 3)
++	scopes = append(scopes, tasksVersionScope{})
++	if ownerID > 0 {
++		scopes = append(scopes, tasksVersionScope{ownerID: ownerID})
++	}
++	if repoID > 0 {
++		scopes = append(scopes, tasksVersionScope{repoID: repoID})
++	}
++
++	time.AfterFunc(taskWakeDelay, func() {
++		wakeTasksVersion(scopes)
++	})
++}
++
++func wakeTasksVersion(scopes []tasksVersionScope) {
++	tasksVersionWaiters.Lock()
++	defer tasksVersionWaiters.Unlock()
++
++	for _, scope := range scopes {
++		for ch := range tasksVersionWaiters.scopes[scope] {
++			select {
++			case ch <- struct{}{}:
++			default:
++				// One pending wake-up is as good as two: the subscriber
++				// re-queries the database when it reads this, so a second
++				// value would only buy it a second identical query.
++			}
++		}
++	}
++}
+--- a/models/actions/tasks_version_wake_test.go
++++ b/models/actions/tasks_version_wake_test.go
+@@ -0,0 +1,190 @@
++// Copyright 2026 The Forgejo Authors. All rights reserved.
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++package actions
++
++import (
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// waited is how long a test is willing to wait for a notification that should
++// already be on its way. Generous against taskWakeDelay, because a loaded
++// test machine is not a fair timer.
++const waited = 5 * time.Second
++
++func requireWoken(t *testing.T, ch <-chan struct{}) {
++	t.Helper()
++	select {
++	case <-ch:
++	case <-time.After(waited):
++		require.FailNow(t, "no notification arrived")
++	}
++}
++
++func requireNotWoken(t *testing.T, ch <-chan struct{}) {
++	t.Helper()
++	select {
++	case <-ch:
++		require.FailNow(t, "a notification arrived that should not have")
++	case <-time.After(10 * taskWakeDelay):
++	}
++}
++
++func TestSubscribeTasksVersion(t *testing.T) {
++	t.Run("the scopes IncreaseTaskVersion writes are the scopes woken", func(t *testing.T) {
++		global, unsubGlobal := SubscribeTasksVersion(0, 0)
++		defer unsubGlobal()
++		owner, unsubOwner := SubscribeTasksVersion(42, 0)
++		defer unsubOwner()
++		repo, unsubRepo := SubscribeTasksVersion(0, 99)
++		defer unsubRepo()
++		otherOwner, unsubOther := SubscribeTasksVersion(43, 0)
++		defer unsubOther()
++
++		notifyTasksVersion(42, 99)
++
++		requireWoken(t, global)
++		requireWoken(t, owner)
++		requireWoken(t, repo)
++		// A runner scoped to another organisation is not woken by this job,
++		// or every runner on the instance wakes for every job.
++		requireNotWoken(t, otherOwner)
++	})
++
++	t.Run("a global job wakes only the global scope", func(t *testing.T) {
++		global, unsubGlobal := SubscribeTasksVersion(0, 0)
++		defer unsubGlobal()
++		owner, unsubOwner := SubscribeTasksVersion(42, 0)
++		defer unsubOwner()
++
++		notifyTasksVersion(0, 0)
++
++		requireWoken(t, global)
++		requireNotWoken(t, owner)
++	})
++
++	t.Run("unsubscribing stops the notifications and the map entry", func(t *testing.T) {
++		ch, unsubscribe := SubscribeTasksVersion(0, 7)
++		unsubscribe()
++
++		tasksVersionWaiters.Lock()
++		_, present := tasksVersionWaiters.scopes[tasksVersionScope{repoID: 7}]
++		tasksVersionWaiters.Unlock()
++		assert.False(t, present, "the scope should be dropped once its last waiter leaves")
++
++		notifyTasksVersion(0, 7)
++		requireNotWoken(t, ch)
++
++		// Idempotent: a caller that unsubscribes twice must not panic, since
++		// FetchTask unsubscribes from a defer on every path.
++		unsubscribe()
++	})
++
++	t.Run("every waiter on a scope is woken", func(t *testing.T) {
++		first, unsubFirst := SubscribeTasksVersion(0, 11)
++		defer unsubFirst()
++		second, unsubSecond := SubscribeTasksVersion(0, 11)
++		defer unsubSecond()
++
++		notifyTasksVersion(0, 11)
++
++		requireWoken(t, first)
++		requireWoken(t, second)
++	})
++
++	t.Run("notifying with nobody waiting does not block", func(t *testing.T) {
++		done := make(chan struct{})
++		go func() {
++			defer close(done)
++			notifyTasksVersion(1, 2)
++			wakeTasksVersion([]tasksVersionScope{{}})
++		}()
++		select {
++		case <-done:
++		case <-time.After(waited):
++			require.FailNow(t, "notifying blocked with no subscriber")
++		}
++	})
++
++	t.Run("survives concurrent subscribers, publishers and leavers", func(t *testing.T) {
++		// The registry is one mutex over one map, so this is a stress test
++		// rather than a proof; run it under -race where the kernel allows
++		// the race detector to map its shadow memory.
++		const workers = 32
++
++		var wg sync.WaitGroup
++		for worker := range workers {
++			wg.Add(3)
++
++			go func() {
++				defer wg.Done()
++				for round := range 50 {
++					ch, unsubscribe := SubscribeTasksVersion(int64(worker), int64(round))
++					select {
++					case <-ch:
++					default:
++					}
++					unsubscribe()
++				}
++			}()
++
++			go func() {
++				defer wg.Done()
++				for round := range 50 {
++					notifyTasksVersion(int64(worker), int64(round))
++				}
++			}()
++
++			go func() {
++				defer wg.Done()
++				for round := range 50 {
++					wakeTasksVersion([]tasksVersionScope{
++						{},
++						{ownerID: int64(worker)},
++						{repoID: int64(round)},
++					})
++				}
++			}()
++		}
++
++		done := make(chan struct{})
++		go func() {
++			wg.Wait()
++			close(done)
++		}()
++
++		select {
++		case <-done:
++		case <-time.After(30 * time.Second):
++			require.FailNow(t, "the registry deadlocked under concurrent use")
++		}
++
++		// Every subscriber above unsubscribed, so the registry must be empty
++		// again: a leak here is a goroutine's worth of wake-up work paid on
++		// every job for the lifetime of the process.
++		time.Sleep(4 * taskWakeDelay) // let the delayed notifications land
++		tasksVersionWaiters.Lock()
++		remaining := len(tasksVersionWaiters.scopes)
++		tasksVersionWaiters.Unlock()
++		assert.Zero(t, remaining, "subscriptions leaked")
++	})
++
++	t.Run("a second notification is coalesced rather than queued", func(t *testing.T) {
++		ch, unsubscribe := SubscribeTasksVersion(0, 13)
++		defer unsubscribe()
++
++		scope := []tasksVersionScope{{repoID: 13}}
++		wakeTasksVersion(scope)
++		wakeTasksVersion(scope)
++
++		requireWoken(t, ch)
++		// One wake-up, not two: the subscriber re-queries the database when
++		// it reads one, so a second would only buy an identical query.
++		requireNotWoken(t, ch)
++	})
++}
+--- a/modules/setting/actions.go
++++ b/modules/setting/actions.go
+@@ -21,6 +21,7 @@
+ 		ArtifactStorage              *Storage          // how the created artifacts should be stored
+ 		ArtifactRetentionDays        int64             `ini:"ARTIFACT_RETENTION_DAYS"`
+ 		DefaultActionsURL            defaultActionsURL `ini:"DEFAULT_ACTIONS_URL"`
++		FetchTaskWaitTimeout         time.Duration     `ini:"FETCH_TASK_WAIT_TIMEOUT"`
+ 		ZombieTaskTimeout            time.Duration     `ini:"ZOMBIE_TASK_TIMEOUT"`
+ 		EndlessTaskTimeout           time.Duration     `ini:"ENDLESS_TASK_TIMEOUT"`
+ 		AbandonedJobTimeout          time.Duration     `ini:"ABANDONED_JOB_TIMEOUT"`
+@@ -31,7 +32,14 @@
+ 
+ 		IDTokenKeyCfg *jwtx.KeyCfg
+ 	}{
+-		Enabled:                      true,
++		Enabled: true,
++		// Zero, so an instance that is not configured for this behaves
++		// exactly as before: FetchTask answers at once and the runner's own
++		// fetch_interval decides how soon a job starts. See
++		// FETCH_TASK_WAIT_TIMEOUT in app.example.ini for what to weigh when
++		// turning it on - above all, the runner's fetch_timeout and the read
++		// timeout of any reverse proxy in front of Forgejo.
++		FetchTaskWaitTimeout:         0,
+ 		DefaultActionsURL:            defaultActionsURLForgejo,
+ 		SkipWorkflowStrings:          []string{"[skip ci]", "[ci skip]", "[no ci]", "[skip actions]", "[actions skip]"},
+ 		LimitDispatchInputs:          100,
+--- a/routers/api/actions/runner/runner.go
++++ b/routers/api/actions/runner/runner.go
+@@ -8,12 +8,15 @@
+ 	"errors"
+ 	"fmt"
+ 	"net/http"
++	"time"
+ 
+ 	actions_model "forgejo.org/models/actions"
+ 	repo_model "forgejo.org/models/repo"
+ 	user_model "forgejo.org/models/user"
+ 	"forgejo.org/modules/actions"
++	"forgejo.org/modules/graceful"
+ 	"forgejo.org/modules/log"
++	"forgejo.org/modules/setting"
+ 	"forgejo.org/modules/sync"
+ 	"forgejo.org/modules/util"
+ 	actions_service "forgejo.org/services/actions"
+@@ -135,13 +138,117 @@
+ }
+ 
+ // FetchTask assigns a task to the runner
++// maxFetchTaskQueries is how many times one held FetchTask will query the
++// database before it answers regardless. It bounds the cost of a hold on an
++// instance whose tasks version moves constantly, and it bounds the lifetime
++// of the goroutine holding it, which the earlier attempt at long polling
++// listed as an open question.
++const maxFetchTaskQueries = 16
++
++// FetchTask answers with a task if one is waiting for this runner.
++//
++// With [actions].FETCH_TASK_WAIT_TIMEOUT set, it does not answer "nothing to
++// do" immediately: it subscribes to the tasks-version scopes this runner
++// polls on, and holds the request until a job appears, the wait expires, the
++// client gives up, or Forgejo shuts down. Nothing pushes a job to a runner,
++// so this is what stands between a job and the runner's fetch_interval - at
++// the default 2s interval an idle runner asks 43200 times a day and a job
++// waits up to 2s to start, both of which this removes.
++//
++// The hold is a held HTTP request on the existing Connect RPC rather than a
++// new transport. It therefore needs no protocol change and no new
++// authentication path, and a runner too old to know about it is unaffected:
++// it sends the same request, and receives the same answer a little later.
+ func (s *Service) FetchTask(
+ 	ctx context.Context,
+ 	req *connect.Request[runnerv1.FetchTaskRequest],
+ ) (*connect.Response[runnerv1.FetchTaskResponse], error) {
+ 	runner := GetRunner(ctx)
+-
+ 	requestKey := getRequestKey(ctx)
++
++	// SUBSCRIBED BEFORE THE FIRST QUERY, so a job created between the query
++	// and the subscription wakes this request instead of being missed for the
++	// length of a whole wait.
++	var notified <-chan struct{}
++	wait := setting.Actions.FetchTaskWaitTimeout
++	if wait > 0 {
++		var unsubscribe func()
++		notified, unsubscribe = actions_model.SubscribeTasksVersion(runner.OwnerID, runner.RepoID)
++		defer unsubscribe()
++	}
++
++	res, assigned, err := s.fetchTaskOnce(ctx, runner, requestKey, req.Msg)
++	if err != nil || assigned || wait <= 0 {
++		return res, err
++	}
++
++	// Nothing to do, and this runner is willing to be kept waiting.
++	deadline := time.Now().Add(wait)
++	shutdown := graceful.GetManager().IsShutdown()
++
++	// A WOKEN REQUEST THAT FINDS NOTHING GOES BACK TO WAITING rather than
++	// answering, because the version it waits on moves for every job in its
++	// scope and most of them belong to another runner. Answering each time
++	// would hand the client an immediate empty response and have it ask
++	// again at once, which is the busy loop this exists to remove.
++	//
++	// So the hold is bounded twice over: by the deadline, and by the number
++	// of times it is willing to re-query. The second bound matters on a busy
++	// instance, where the global scope can move many times a second and a
++	// hold without it would run a query per move for the whole wait.
++	// Reaching it answers with the version last seen, which leaves the client
++	// polling at its own interval - no worse than an unpatched Forgejo.
++	for attempts := 1; ; attempts++ {
++		remaining := time.Until(deadline)
++		if remaining <= 0 || attempts >= maxFetchTaskQueries {
++			return res, nil
++		}
++
++		timer := time.NewTimer(remaining)
++		select {
++		case <-notified:
++			timer.Stop()
++
++			next, assigned, err := s.fetchTaskOnce(ctx, runner, requestKey, req.Msg)
++			if err != nil {
++				return nil, err
++			}
++			if assigned {
++				return next, nil
++			}
++			// A version that moved for somebody else, or a job another runner
++			// claimed first. Keep the newer version to answer with, and go on
++			// waiting for what remains of the budget.
++			res = next
++		case <-timer.C:
++			return res, nil
++		case <-shutdown:
++			// Answer now rather than hold a request open across a restart,
++			// which is what left the earlier attempt at this hanging on
++			// shutdown. The runner polls again against the new process.
++			timer.Stop()
++			return res, nil
++		case <-ctx.Done():
++			timer.Stop()
++			return nil, connect.NewError(connect.CodeCanceled, ctx.Err())
++		}
++	}
++}
++
++// fetchTaskOnce is one pass of the original FetchTask: recover tasks for a
++// request key, then pick up to the runner's capacity. It reports whether it
++// assigned anything, so the caller can tell "nothing to do" apart from an
++// answer worth sending.
++//
++// The request-key mutex is taken and released per pass, deliberately. Holding
++// it across a wait would make a concurrent request for the same key fail for
++// as long as the wait lasts, rather than for as long as a query takes.
++func (s *Service) fetchTaskOnce(
++	ctx context.Context,
++	runner *actions_model.ActionRunner,
++	requestKey *string,
++	msg *runnerv1.FetchTaskRequest,
++) (*connect.Response[runnerv1.FetchTaskResponse], bool, error) {
+ 	if requestKey != nil {
+ 		// It's possible for Forgejo to receive multiple concurrent requests for a given request key if the client made
+ 		// a request (A), request (A) took longer than the client's HTTP timeout, request (A) continues to run on
+@@ -157,42 +264,42 @@
+ 		if !locked {
+ 			// Another goroutine is currently processing some work for this request key.  Provide an error to the
+ 			// client.  This will allow the client to retry with the same request key at its typical fetch interval.
+-			return nil, connect.NewError(connect.CodeInternal, errors.New("request key is currently locked; retry soon"))
++			return nil, false, connect.NewError(connect.CodeInternal, errors.New("request key is currently locked; retry soon"))
+ 		}
+ 
+ 		recoveredTasks, err := recoverTasks(ctx, runner, *requestKey)
+ 		if err != nil {
+-			return nil, connect.NewError(connect.CodeInternal, err)
++			return nil, false, connect.NewError(connect.CodeInternal, err)
+ 		} else if len(recoveredTasks) > 0 {
+ 			resp := &runnerv1.FetchTaskResponse{
+ 				Task:            recoveredTasks[0],
+ 				TasksVersion:    0,
+ 				AdditionalTasks: recoveredTasks[1:],
+ 			}
+-			return connect.NewResponse(resp), nil
++			return connect.NewResponse(resp), true, nil
+ 		}
+ 	}
+ 
+ 	latestVersion, err := getLatestTasksVersion(ctx, runner.OwnerID, runner.RepoID)
+ 	if err != nil {
+-		return nil, connect.NewError(connect.CodeInternal, err)
++		return nil, false, connect.NewError(connect.CodeInternal, err)
+ 	}
+ 
+ 	var task *runnerv1.Task
+ 	var additionalTasks []*runnerv1.Task
+-	if req.Msg.TasksVersion != latestVersion {
++	if msg.TasksVersion != latestVersion {
+ 		// if the task version in request is not equal to the version in db,
+ 		// it means there may still be some tasks not be assigned.
+ 		// try to pick a task for the runner that send the request.
+ 		if t, err := actions_service.PickTask(ctx, runner, requestKey, nil); err != nil {
+ 			if !actions_service.IsNoTaskAvailable(err) {
+ 				log.Error("pick task failed: %v", err)
+-				return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("pick task: %w", err))
++				return nil, false, connect.NewError(connect.CodeInternal, fmt.Errorf("pick task: %w", err))
+ 			}
+ 		} else {
+ 			task = t
+ 
+-			taskCapacity := req.Msg.GetTaskCapacity()
++			taskCapacity := msg.GetTaskCapacity()
+ 			taskCapacity-- // remove 1 for the task already fetched as `task`
+ 			for taskCapacity > 0 {
+ 				t, err := actions_service.PickTask(ctx, runner, requestKey, nil)
+@@ -216,7 +323,7 @@
+ 		TasksVersion:    latestVersion,
+ 		AdditionalTasks: additionalTasks,
+ 	})
+-	return res, nil
++	return res, task != nil, nil
+ }
+ 
+ func (*Service) FetchSingleTask(
+--- a/routers/api/actions/runner/runner_test.go
++++ b/routers/api/actions/runner/runner_test.go
+@@ -7,9 +7,12 @@
+ 	"context"
+ 	"strings"
+ 	"testing"
++	"time"
+ 
+ 	actions_model "forgejo.org/models/actions"
+ 	"forgejo.org/models/unittest"
++	"forgejo.org/modules/setting"
++	"forgejo.org/modules/test"
+ 
+ 	runnerv1 "code.forgejo.org/forgejo/actions-proto/runner/v1"
+ 	"connectrpc.com/connect"
+@@ -83,3 +86,166 @@
+ 		assert.LessOrEqual(t, len(summary.Content), actions_model.MaxStepSummarySizeBytes)
+ 	})
+ }
++
++func TestFetchTaskWait(t *testing.T) {
++	require.NoError(t, unittest.PrepareTestDatabase())
++
++	service := &Service{}
++	// The global runner from the fixtures, so the scope it waits on is the
++	// global tasks-version row (owner 0, repo 0).
++	runner := unittest.AssertExistsAndLoadBean(t, &actions_model.ActionRunner{ID: 12345678})
++	require.Zero(t, runner.OwnerID)
++	require.Zero(t, runner.RepoID)
++
++	fetch := func(ctx context.Context, knownVersion int64) (*connect.Response[runnerv1.FetchTaskResponse], error) {
++		return service.FetchTask(
++			context.WithValue(ctx, runnerCtxKey{}, runner),
++			connect.NewRequest(&runnerv1.FetchTaskRequest{TasksVersion: knownVersion}),
++		)
++	}
++
++	// The row has to exist before the timing tests, because
++	// getLatestTasksVersion bootstraps a missing one by increasing it, which
++	// is itself a notification and would wake the very request under test.
++	require.NoError(t, actions_model.IncreaseTaskVersion(t.Context(), 0, 0))
++	version, err := actions_model.GetTasksVersionByScope(t.Context(), 0, 0)
++	require.NoError(t, err)
++	require.NotZero(t, version)
++
++	t.Run("answers at once when the wait is disabled", func(t *testing.T) {
++		defer test.MockVariableValue(&setting.Actions.FetchTaskWaitTimeout, 0)()
++
++		started := time.Now()
++		res, err := fetch(t.Context(), version)
++		require.NoError(t, err)
++		assert.Nil(t, res.Msg.Task)
++		assert.Equal(t, version, res.Msg.TasksVersion)
++		assert.Less(t, time.Since(started), time.Second,
++			"a disabled wait must not hold the request at all")
++	})
++
++	t.Run("holds the request when there is no work, then answers", func(t *testing.T) {
++		defer test.MockVariableValue(&setting.Actions.FetchTaskWaitTimeout, 300*time.Millisecond)()
++
++		started := time.Now()
++		res, err := fetch(t.Context(), version)
++		require.NoError(t, err)
++		assert.Nil(t, res.Msg.Task)
++		assert.Equal(t, version, res.Msg.TasksVersion)
++		assert.GreaterOrEqual(t, time.Since(started), 300*time.Millisecond,
++			"the request should have been held for the whole wait")
++	})
++
++	t.Run("re-queries when the tasks version moves", func(t *testing.T) {
++		// A held request that is woken and finds nothing pickable goes back
++		// to waiting, so what proves the wake-up is the version it answers
++		// with: the one current when it last queried, not the one it was
++		// given. Nothing in the fixtures is pickable by this runner, so a
++		// task in the response is not what to assert on here - the real
++		// claim path is unchanged and is exercised against a live runner.
++		const wait = 1500 * time.Millisecond
++		defer test.MockVariableValue(&setting.Actions.FetchTaskWaitTimeout, wait)()
++
++		type result struct {
++			res *connect.Response[runnerv1.FetchTaskResponse]
++			err error
++		}
++		done := make(chan result, 1)
++		started := time.Now()
++		go func() {
++			res, err := fetch(t.Context(), version)
++			done <- result{res: res, err: err}
++		}()
++
++		// Long enough that the request is parked in its wait rather than
++		// still on its first query, so a pass here means the notification
++		// did the work and not a race.
++		time.Sleep(300 * time.Millisecond)
++		require.NoError(t, actions_model.IncreaseTaskVersion(t.Context(), 0, 0))
++
++		bumped, err := actions_model.GetTasksVersionByScope(t.Context(), 0, 0)
++		require.NoError(t, err)
++		require.Greater(t, bumped, version)
++
++		select {
++		case got := <-done:
++			require.NoError(t, got.err)
++			assert.Equal(t, bumped, got.res.Msg.TasksVersion,
++				"the woken request should have re-read the version")
++			assert.GreaterOrEqual(t, time.Since(started), wait,
++				"finding no work, it should wait out the rest of its budget")
++		case <-time.After(30 * time.Second):
++			require.FailNow(t, "the held request never returned")
++		}
++
++		version = bumped
++	})
++
++	t.Run("stops re-querying after the query cap", func(t *testing.T) {
++		// A minute of budget, so only the cap can end this.
++		defer test.MockVariableValue(&setting.Actions.FetchTaskWaitTimeout, time.Minute)()
++
++		done := make(chan error, 1)
++		started := time.Now()
++		go func() {
++			_, err := fetch(t.Context(), version)
++			done <- err
++		}()
++		time.Sleep(300 * time.Millisecond)
++
++		// One bump per query the hold is allowed, so it reaches the cap
++		// rather than the deadline.
++		for range maxFetchTaskQueries + 2 {
++			require.NoError(t, actions_model.IncreaseTaskVersion(t.Context(), 0, 0))
++			time.Sleep(10 * time.Millisecond)
++		}
++
++		select {
++		case err := <-done:
++			require.NoError(t, err)
++			assert.Less(t, time.Since(started), 30*time.Second,
++				"the cap should have ended the hold well before its deadline")
++		case <-time.After(30 * time.Second):
++			require.FailNow(t, "the query cap did not end the hold")
++		}
++
++		version, err = actions_model.GetTasksVersionByScope(t.Context(), 0, 0)
++		require.NoError(t, err)
++	})
++
++	t.Run("gives up when the client does", func(t *testing.T) {
++		defer test.MockVariableValue(&setting.Actions.FetchTaskWaitTimeout, time.Minute)()
++
++		ctx, cancel := context.WithCancel(t.Context())
++		errs := make(chan error, 1)
++		started := time.Now()
++		go func() {
++			_, err := fetch(ctx, version)
++			errs <- err
++		}()
++
++		time.Sleep(200 * time.Millisecond)
++		cancel()
++
++		select {
++		case err := <-errs:
++			require.Error(t, err)
++			assert.Equal(t, connect.CodeCanceled, connect.CodeOf(err))
++			assert.Less(t, time.Since(started), 30*time.Second)
++		case <-time.After(30 * time.Second):
++			require.FailNow(t, "a cancelled request was still held")
++		}
++	})
++
++	t.Run("leaves no subscription behind", func(t *testing.T) {
++		defer test.MockVariableValue(&setting.Actions.FetchTaskWaitTimeout, 50*time.Millisecond)()
++
++		for range 5 {
++			_, err := fetch(t.Context(), version)
++			require.NoError(t, err)
++		}
++		// Nothing to assert against from here except that a leak would show
++		// up as a growing wake cost; the registry's own test covers the
++		// unsubscribe, and this exercises the defer on the real path.
++	})
++}

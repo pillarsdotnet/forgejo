@@ -49,7 +49,7 @@ GOTOOLCHAIN = go1.27.4
 # SetVersionStringWithEngine: Malformed version" before it binds a port.
 # Build metadata after the single "+" is dot-separated, hence the form below.
 GITEA_COMPATIBILITY = gitea-1.22.0
-FORGEJO_VERSION = $(UPSTREAM)+$(GITEA_COMPATIBILITY).mldsa-pq2
+FORGEJO_VERSION = $(UPSTREAM)+$(GITEA_COMPATIBILITY).mldsa-pq3
 
 # The modules whose released versions carry advisories. A Go binary carries
 # its whole module set, trivy reads it out, and the standing rule for

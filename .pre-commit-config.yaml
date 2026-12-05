@@ -10,6 +10,16 @@
 # Setup:   pre-commit install        (installs the git hook)
 # Run all: pre-commit run --all-files
 # Bump:    pre-commit autoupdate
+# A PATCH FILE IS DATA, NOT SOURCE. Nothing here may touch one: an empty
+# context line in a unified diff is a single space, and trailing-whitespace
+# strips it to nothing. `patch` and `quilt` tolerate that; `git apply` calls
+# the file corrupt, and a trailing space inside content rather than in an
+# empty context line applies with fuzz and silently changes what it inserts.
+# Measured 2026-12-05: the hook rewrote eleven lines of a patch on staging,
+# and 45 of 300 patch files in these repositories already carry a
+# zero-length hunk line.
+exclude: \.(patch|diff)$
+
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v6.0.0

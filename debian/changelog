@@ -1,3 +1,61 @@
+forgejo (1:17.0.2+mldsa2-1) UNRELEASED; urgency=medium
+
+  * Add patches/forgejo/0002, which holds FetchTask open until a job is
+    available instead of answering "nothing to do" at once. The patch set
+    revision is bumped rather than the upstream version, per README.md:
+    Forgejo has not moved, this packaging's patch series has.
+  * What it buys on racknerd: the runner asked 8640 times a day at the 10s
+    fetch_interval set on 2026-12-05, and a job waited up to 10s to start.
+    With [actions] FETCH_TASK_WAIT_TIMEOUT set, the request is held instead
+    and a job starts as soon as it exists.
+  * OFF UNLESS CONFIGURED. FETCH_TASK_WAIT_TIMEOUT defaults to zero, which
+    is exactly the behaviour of an unpatched Forgejo, so installing this
+    package changes nothing until app.ini says otherwise. The value must be
+    shorter than the runner's fetch_timeout and shorter than nginx's
+    proxy_read_timeout, which defaults to 60s; 25s against the 30s
+    fetch_timeout this estate sets leaves margin for both.
+  * The signal it waits on already existed. IncreaseTaskVersion is called
+    wherever a job becomes runnable and writes exactly the global, owner and
+    repository rows a runner polls, so the patch adds a waiter registry
+    beside that counter and publishes to it after the transaction commits.
+    Assignment is untouched: it stays the optimistic "UPDATE ... WHERE
+    task_id = 0", so a notification that is late, duplicated or lost costs a
+    query and never a wrong answer.
+  * No protocol change, so nothing in actions-proto moves and no runner needs
+    rebuilding. An older runner sends the same request and receives the same
+    answer, later.
+  * This finishes work upstream left open. forgejo/forgejo#3998 has asked for
+    it since 2024, and the one attempt, forgejo/forgejo!3217, was closed
+    unmerged in June 2024 with its branch deleted, listing three open
+    questions: shutdown, a hard iteration limit, and channel lifetime. The
+    patch answers all three -- the wait selects on the graceful manager's
+    shutdown channel, one hold queries the database at most sixteen times
+    however often the version moves, and each hold owns one buffered channel
+    dropped by a defer on every return path.
+  * Tests: thirteen subtests, run against a clean 17.0.2 tarball with the
+    series applied. They cover the registry directly, including that it wakes
+    the scopes IncreaseTaskVersion writes and no others, and FetchTask
+    against the fixture database for the disabled, held, re-queried, capped
+    and cancelled cases. Both packages also pass under -race, which on this
+    distribution needs "-buildmode=exe -ldflags '-extldflags=-no-pie'":
+    Ubuntu's Go defaults a cgo build to a position independent executable
+    and ThreadSanitizer cannot map its shadow for one.
+  * The version the binary reports goes to mldsa-pq3, so the admin panel
+    distinguishes a forge running this patch set from one running the
+    key patch alone. It is still one "+" with dot-separated build metadata,
+    which is the constraint Forgejo's own semver parse imposes.
+  * NOT COVERED BY A TEST: that a job actually starts. Nothing in upstream's
+    fixtures is pickable by the fixture runner, so the claim path is proved
+    by the runner on this host or not at all. Install, set the timeout,
+    restart, push, and watch the job start without the wait.
+  * Forwarded: not-yet. The patch is written to be upstreamable -- default
+    off, no protocol change, tests included -- and is deliberately narrower
+    than the issue: only FetchTask waits, FetchSingleTask still answers at
+    once, because one mechanism proving itself first is worth more than two
+    landing together.
+
+ -- Robert August Vincent II (Bob) <pillarsdotnet@gmail.com>  Fri, 04 Dec 2026 22:44:17 -0500
+
 forgejo (1:17.0.2+mldsa1-1) UNRELEASED; urgency=medium
 
   * First packaged build. Forgejo 17.0.2 with one patch, so that an

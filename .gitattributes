@@ -1,0 +1,6 @@
+# A patch file is data for patch(1), not source to tidy. Keep its bytes
+# exactly as they are: an empty context line is a single space, and a
+# whitespace fixer strips it to nothing. See .pre-commit-config.yaml, which
+# excludes the same files from every hook.
+*.patch -text -whitespace
+*.diff  -text -whitespace
