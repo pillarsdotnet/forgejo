@@ -85,6 +85,49 @@ and shorter than the read timeout of whatever proxies the forge — `nginx`
 defaults `proxy_read_timeout` to 60s. Against the 30s `fetch_timeout` this
 estate sets, 25s leaves margin for both.
 
+## Measuring whether the hold is working
+
+Ask the forge for a task with the runner's own credentials and time the
+answer. A forge holding the request answers after `FETCH_TASK_WAIT_TIMEOUT`
+with no task in the body; a forge without the patch answers in milliseconds:
+
+```sh
+u=$(sudo python3 -c 'import json;print(json.load(open("/var/lib/forgejo-runner/.runner"))["uuid"])')
+t=$(sudo python3 -c 'import json;print(json.load(open("/var/lib/forgejo-runner/.runner"))["token"])')
+curl -sS -o /dev/null -w '%{time_total}s %{http_code}\n' --max-time 40 \
+  -H 'Content-Type: application/json' -H "x-runner-uuid: $u" -H "x-runner-token: $t" \
+  --data '{"tasksVersion":"0"}' \
+  https://forgejo.bobbalisa.org/api/actions/runner.v1.RunnerService/FetchTask
+```
+
+**Run it only when no job is waiting.** It authenticates as the runner, so a
+task that is available will be handed to `curl` and claimed by a client that
+will never execute it, leaving the job stranded until the zombie-task
+timeout. Measured on `racknerd` 2026-12-05, with the queue empty: 25.11s
+and 25.16s against a 25s setting.
+
+What the hold is worth is a latency question, and the forge's own database
+answers it. A job with no upstream dependency that waited under a minute was
+not queued behind other work, so its wait is the poll interval:
+
+```sql
+SELECT count(*) AS jobs,
+       printf('%.2f', avg(j.started - j.created)) AS avg_s,
+       printf('%.1f%%', 100.0*sum((j.started - j.created) <= 1)/count(*)) AS within_1s
+FROM action_run_job j
+WHERE j.started > 0
+  AND (j.needs IS NULL OR j.needs IN ('', '[]', 'null'))
+  AND (j.started - j.created) < 60
+  AND j.created > strftime('%s','now','-7 days');
+```
+
+Before the patch went live: 7.08s and 61.1% over fourteen days at the 2s
+interval, 11.17s and 25.0% in the hours after the interval went to 10s. The
+cutoff is the assumption in that query, and it is stated rather than hidden -
+`forgejo_runner_capacity` is 1 on this host, so 704 of the preceding 1457
+jobs waited a minute or more purely for the runner to be free, and no change
+to how a job is dispatched touches those.
+
 Upstream has wanted this since 2024 and does not have it. The tracking issue
 is [forgejo#3998](https://codeberg.org/forgejo/forgejo/issues/3998); the one
 attempt at it,
