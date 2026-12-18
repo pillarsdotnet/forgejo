@@ -21,6 +21,7 @@ var (
 		ArtifactStorage              *Storage          // how the created artifacts should be stored
 		ArtifactRetentionDays        int64             `ini:"ARTIFACT_RETENTION_DAYS"`
 		DefaultActionsURL            defaultActionsURL `ini:"DEFAULT_ACTIONS_URL"`
+		FetchTaskWaitTimeout         time.Duration     `ini:"FETCH_TASK_WAIT_TIMEOUT"`
 		ZombieTaskTimeout            time.Duration     `ini:"ZOMBIE_TASK_TIMEOUT"`
 		EndlessTaskTimeout           time.Duration     `ini:"ENDLESS_TASK_TIMEOUT"`
 		AbandonedJobTimeout          time.Duration     `ini:"ABANDONED_JOB_TIMEOUT"`
@@ -31,7 +32,14 @@ var (
 
 		IDTokenKeyCfg *jwtx.KeyCfg
 	}{
-		Enabled:                      true,
+		Enabled: true,
+		// Zero, so an instance that is not configured for this behaves
+		// exactly as before: FetchTask answers at once and the runner's own
+		// fetch_interval decides how soon a job starts. See
+		// FETCH_TASK_WAIT_TIMEOUT in app.example.ini for what to weigh when
+		// turning it on - above all, the runner's fetch_timeout and the read
+		// timeout of any reverse proxy in front of Forgejo.
+		FetchTaskWaitTimeout:         0,
 		DefaultActionsURL:            defaultActionsURLForgejo,
 		SkipWorkflowStrings:          []string{"[skip ci]", "[ci skip]", "[no ci]", "[skip actions]", "[actions skip]"},
 		LimitDispatchInputs:          100,

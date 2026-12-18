@@ -7,9 +7,12 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	actions_model "forgejo.org/models/actions"
 	"forgejo.org/models/unittest"
+	"forgejo.org/modules/setting"
+	"forgejo.org/modules/test"
 
 	runnerv1 "code.forgejo.org/forgejo/actions-proto/runner/v1"
 	"connectrpc.com/connect"
@@ -81,5 +84,168 @@ func TestUpdateStepSummary(t *testing.T) {
 		))
 		summary := unittest.AssertExistsAndLoadBean(t, &actions_model.ActionTaskStepSummary{StepID: secondStep.ID})
 		assert.LessOrEqual(t, len(summary.Content), actions_model.MaxStepSummarySizeBytes)
+	})
+}
+
+func TestFetchTaskWait(t *testing.T) {
+	require.NoError(t, unittest.PrepareTestDatabase())
+
+	service := &Service{}
+	// The global runner from the fixtures, so the scope it waits on is the
+	// global tasks-version row (owner 0, repo 0).
+	runner := unittest.AssertExistsAndLoadBean(t, &actions_model.ActionRunner{ID: 12345678})
+	require.Zero(t, runner.OwnerID)
+	require.Zero(t, runner.RepoID)
+
+	fetch := func(ctx context.Context, knownVersion int64) (*connect.Response[runnerv1.FetchTaskResponse], error) {
+		return service.FetchTask(
+			context.WithValue(ctx, runnerCtxKey{}, runner),
+			connect.NewRequest(&runnerv1.FetchTaskRequest{TasksVersion: knownVersion}),
+		)
+	}
+
+	// The row has to exist before the timing tests, because
+	// getLatestTasksVersion bootstraps a missing one by increasing it, which
+	// is itself a notification and would wake the very request under test.
+	require.NoError(t, actions_model.IncreaseTaskVersion(t.Context(), 0, 0))
+	version, err := actions_model.GetTasksVersionByScope(t.Context(), 0, 0)
+	require.NoError(t, err)
+	require.NotZero(t, version)
+
+	t.Run("answers at once when the wait is disabled", func(t *testing.T) {
+		defer test.MockVariableValue(&setting.Actions.FetchTaskWaitTimeout, 0)()
+
+		started := time.Now()
+		res, err := fetch(t.Context(), version)
+		require.NoError(t, err)
+		assert.Nil(t, res.Msg.Task)
+		assert.Equal(t, version, res.Msg.TasksVersion)
+		assert.Less(t, time.Since(started), time.Second,
+			"a disabled wait must not hold the request at all")
+	})
+
+	t.Run("holds the request when there is no work, then answers", func(t *testing.T) {
+		defer test.MockVariableValue(&setting.Actions.FetchTaskWaitTimeout, 300*time.Millisecond)()
+
+		started := time.Now()
+		res, err := fetch(t.Context(), version)
+		require.NoError(t, err)
+		assert.Nil(t, res.Msg.Task)
+		assert.Equal(t, version, res.Msg.TasksVersion)
+		assert.GreaterOrEqual(t, time.Since(started), 300*time.Millisecond,
+			"the request should have been held for the whole wait")
+	})
+
+	t.Run("re-queries when the tasks version moves", func(t *testing.T) {
+		// A held request that is woken and finds nothing pickable goes back
+		// to waiting, so what proves the wake-up is the version it answers
+		// with: the one current when it last queried, not the one it was
+		// given. Nothing in the fixtures is pickable by this runner, so a
+		// task in the response is not what to assert on here - the real
+		// claim path is unchanged and is exercised against a live runner.
+		const wait = 1500 * time.Millisecond
+		defer test.MockVariableValue(&setting.Actions.FetchTaskWaitTimeout, wait)()
+
+		type result struct {
+			res *connect.Response[runnerv1.FetchTaskResponse]
+			err error
+		}
+		done := make(chan result, 1)
+		started := time.Now()
+		go func() {
+			res, err := fetch(t.Context(), version)
+			done <- result{res: res, err: err}
+		}()
+
+		// Long enough that the request is parked in its wait rather than
+		// still on its first query, so a pass here means the notification
+		// did the work and not a race.
+		time.Sleep(300 * time.Millisecond)
+		require.NoError(t, actions_model.IncreaseTaskVersion(t.Context(), 0, 0))
+
+		bumped, err := actions_model.GetTasksVersionByScope(t.Context(), 0, 0)
+		require.NoError(t, err)
+		require.Greater(t, bumped, version)
+
+		select {
+		case got := <-done:
+			require.NoError(t, got.err)
+			assert.Equal(t, bumped, got.res.Msg.TasksVersion,
+				"the woken request should have re-read the version")
+			assert.GreaterOrEqual(t, time.Since(started), wait,
+				"finding no work, it should wait out the rest of its budget")
+		case <-time.After(30 * time.Second):
+			require.FailNow(t, "the held request never returned")
+		}
+
+		version = bumped
+	})
+
+	t.Run("stops re-querying after the query cap", func(t *testing.T) {
+		// A minute of budget, so only the cap can end this.
+		defer test.MockVariableValue(&setting.Actions.FetchTaskWaitTimeout, time.Minute)()
+
+		done := make(chan error, 1)
+		started := time.Now()
+		go func() {
+			_, err := fetch(t.Context(), version)
+			done <- err
+		}()
+		time.Sleep(300 * time.Millisecond)
+
+		// One bump per query the hold is allowed, so it reaches the cap
+		// rather than the deadline.
+		for range maxFetchTaskQueries + 2 {
+			require.NoError(t, actions_model.IncreaseTaskVersion(t.Context(), 0, 0))
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+			assert.Less(t, time.Since(started), 30*time.Second,
+				"the cap should have ended the hold well before its deadline")
+		case <-time.After(30 * time.Second):
+			require.FailNow(t, "the query cap did not end the hold")
+		}
+
+		version, err = actions_model.GetTasksVersionByScope(t.Context(), 0, 0)
+		require.NoError(t, err)
+	})
+
+	t.Run("gives up when the client does", func(t *testing.T) {
+		defer test.MockVariableValue(&setting.Actions.FetchTaskWaitTimeout, time.Minute)()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		errs := make(chan error, 1)
+		started := time.Now()
+		go func() {
+			_, err := fetch(ctx, version)
+			errs <- err
+		}()
+
+		time.Sleep(200 * time.Millisecond)
+		cancel()
+
+		select {
+		case err := <-errs:
+			require.Error(t, err)
+			assert.Equal(t, connect.CodeCanceled, connect.CodeOf(err))
+			assert.Less(t, time.Since(started), 30*time.Second)
+		case <-time.After(30 * time.Second):
+			require.FailNow(t, "a cancelled request was still held")
+		}
+	})
+
+	t.Run("leaves no subscription behind", func(t *testing.T) {
+		defer test.MockVariableValue(&setting.Actions.FetchTaskWaitTimeout, 50*time.Millisecond)()
+
+		for range 5 {
+			_, err := fetch(t.Context(), version)
+			require.NoError(t, err)
+		}
+		// Nothing to assert against from here except that a leak would show
+		// up as a growing wake cost; the registry's own test covers the
+		// unsubscribe, and this exercises the defer on the real path.
 	})
 }

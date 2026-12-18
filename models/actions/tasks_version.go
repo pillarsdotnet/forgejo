@@ -101,5 +101,14 @@ func IncreaseTaskVersion(ctx context.Context, ownerID, repoID int64) error {
 		}
 	}
 
-	return committer.Commit()
+	if err := committer.Commit(); err != nil {
+		return err
+	}
+
+	// After the commit, never before it: a runner woken while this
+	// transaction is still open queries the version it was told had moved and
+	// sees the old one. See taskWakeDelay for the rest of that window.
+	notifyTasksVersion(ownerID, repoID)
+
+	return nil
 }

@@ -8,12 +8,15 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"time"
 
 	actions_model "forgejo.org/models/actions"
 	repo_model "forgejo.org/models/repo"
 	user_model "forgejo.org/models/user"
 	"forgejo.org/modules/actions"
+	"forgejo.org/modules/graceful"
 	"forgejo.org/modules/log"
+	"forgejo.org/modules/setting"
 	"forgejo.org/modules/sync"
 	"forgejo.org/modules/util"
 	actions_service "forgejo.org/services/actions"
@@ -135,13 +138,117 @@ func (*Service) Declare(
 }
 
 // FetchTask assigns a task to the runner
+// maxFetchTaskQueries is how many times one held FetchTask will query the
+// database before it answers regardless. It bounds the cost of a hold on an
+// instance whose tasks version moves constantly, and it bounds the lifetime
+// of the goroutine holding it, which the earlier attempt at long polling
+// listed as an open question.
+const maxFetchTaskQueries = 16
+
+// FetchTask answers with a task if one is waiting for this runner.
+//
+// With [actions].FETCH_TASK_WAIT_TIMEOUT set, it does not answer "nothing to
+// do" immediately: it subscribes to the tasks-version scopes this runner
+// polls on, and holds the request until a job appears, the wait expires, the
+// client gives up, or Forgejo shuts down. Nothing pushes a job to a runner,
+// so this is what stands between a job and the runner's fetch_interval - at
+// the default 2s interval an idle runner asks 43200 times a day and a job
+// waits up to 2s to start, both of which this removes.
+//
+// The hold is a held HTTP request on the existing Connect RPC rather than a
+// new transport. It therefore needs no protocol change and no new
+// authentication path, and a runner too old to know about it is unaffected:
+// it sends the same request, and receives the same answer a little later.
 func (s *Service) FetchTask(
 	ctx context.Context,
 	req *connect.Request[runnerv1.FetchTaskRequest],
 ) (*connect.Response[runnerv1.FetchTaskResponse], error) {
 	runner := GetRunner(ctx)
-
 	requestKey := getRequestKey(ctx)
+
+	// SUBSCRIBED BEFORE THE FIRST QUERY, so a job created between the query
+	// and the subscription wakes this request instead of being missed for the
+	// length of a whole wait.
+	var notified <-chan struct{}
+	wait := setting.Actions.FetchTaskWaitTimeout
+	if wait > 0 {
+		var unsubscribe func()
+		notified, unsubscribe = actions_model.SubscribeTasksVersion(runner.OwnerID, runner.RepoID)
+		defer unsubscribe()
+	}
+
+	res, assigned, err := s.fetchTaskOnce(ctx, runner, requestKey, req.Msg)
+	if err != nil || assigned || wait <= 0 {
+		return res, err
+	}
+
+	// Nothing to do, and this runner is willing to be kept waiting.
+	deadline := time.Now().Add(wait)
+	shutdown := graceful.GetManager().IsShutdown()
+
+	// A WOKEN REQUEST THAT FINDS NOTHING GOES BACK TO WAITING rather than
+	// answering, because the version it waits on moves for every job in its
+	// scope and most of them belong to another runner. Answering each time
+	// would hand the client an immediate empty response and have it ask
+	// again at once, which is the busy loop this exists to remove.
+	//
+	// So the hold is bounded twice over: by the deadline, and by the number
+	// of times it is willing to re-query. The second bound matters on a busy
+	// instance, where the global scope can move many times a second and a
+	// hold without it would run a query per move for the whole wait.
+	// Reaching it answers with the version last seen, which leaves the client
+	// polling at its own interval - no worse than an unpatched Forgejo.
+	for attempts := 1; ; attempts++ {
+		remaining := time.Until(deadline)
+		if remaining <= 0 || attempts >= maxFetchTaskQueries {
+			return res, nil
+		}
+
+		timer := time.NewTimer(remaining)
+		select {
+		case <-notified:
+			timer.Stop()
+
+			next, assigned, err := s.fetchTaskOnce(ctx, runner, requestKey, req.Msg)
+			if err != nil {
+				return nil, err
+			}
+			if assigned {
+				return next, nil
+			}
+			// A version that moved for somebody else, or a job another runner
+			// claimed first. Keep the newer version to answer with, and go on
+			// waiting for what remains of the budget.
+			res = next
+		case <-timer.C:
+			return res, nil
+		case <-shutdown:
+			// Answer now rather than hold a request open across a restart,
+			// which is what left the earlier attempt at this hanging on
+			// shutdown. The runner polls again against the new process.
+			timer.Stop()
+			return res, nil
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, connect.NewError(connect.CodeCanceled, ctx.Err())
+		}
+	}
+}
+
+// fetchTaskOnce is one pass of the original FetchTask: recover tasks for a
+// request key, then pick up to the runner's capacity. It reports whether it
+// assigned anything, so the caller can tell "nothing to do" apart from an
+// answer worth sending.
+//
+// The request-key mutex is taken and released per pass, deliberately. Holding
+// it across a wait would make a concurrent request for the same key fail for
+// as long as the wait lasts, rather than for as long as a query takes.
+func (s *Service) fetchTaskOnce(
+	ctx context.Context,
+	runner *actions_model.ActionRunner,
+	requestKey *string,
+	msg *runnerv1.FetchTaskRequest,
+) (*connect.Response[runnerv1.FetchTaskResponse], bool, error) {
 	if requestKey != nil {
 		// It's possible for Forgejo to receive multiple concurrent requests for a given request key if the client made
 		// a request (A), request (A) took longer than the client's HTTP timeout, request (A) continues to run on
@@ -157,42 +264,42 @@ func (s *Service) FetchTask(
 		if !locked {
 			// Another goroutine is currently processing some work for this request key.  Provide an error to the
 			// client.  This will allow the client to retry with the same request key at its typical fetch interval.
-			return nil, connect.NewError(connect.CodeInternal, errors.New("request key is currently locked; retry soon"))
+			return nil, false, connect.NewError(connect.CodeInternal, errors.New("request key is currently locked; retry soon"))
 		}
 
 		recoveredTasks, err := recoverTasks(ctx, runner, *requestKey)
 		if err != nil {
-			return nil, connect.NewError(connect.CodeInternal, err)
+			return nil, false, connect.NewError(connect.CodeInternal, err)
 		} else if len(recoveredTasks) > 0 {
 			resp := &runnerv1.FetchTaskResponse{
 				Task:            recoveredTasks[0],
 				TasksVersion:    0,
 				AdditionalTasks: recoveredTasks[1:],
 			}
-			return connect.NewResponse(resp), nil
+			return connect.NewResponse(resp), true, nil
 		}
 	}
 
 	latestVersion, err := getLatestTasksVersion(ctx, runner.OwnerID, runner.RepoID)
 	if err != nil {
-		return nil, connect.NewError(connect.CodeInternal, err)
+		return nil, false, connect.NewError(connect.CodeInternal, err)
 	}
 
 	var task *runnerv1.Task
 	var additionalTasks []*runnerv1.Task
-	if req.Msg.TasksVersion != latestVersion {
+	if msg.TasksVersion != latestVersion {
 		// if the task version in request is not equal to the version in db,
 		// it means there may still be some tasks not be assigned.
 		// try to pick a task for the runner that send the request.
 		if t, err := actions_service.PickTask(ctx, runner, requestKey, nil); err != nil {
 			if !actions_service.IsNoTaskAvailable(err) {
 				log.Error("pick task failed: %v", err)
-				return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("pick task: %w", err))
+				return nil, false, connect.NewError(connect.CodeInternal, fmt.Errorf("pick task: %w", err))
 			}
 		} else {
 			task = t
 
-			taskCapacity := req.Msg.GetTaskCapacity()
+			taskCapacity := msg.GetTaskCapacity()
 			taskCapacity-- // remove 1 for the task already fetched as `task`
 			for taskCapacity > 0 {
 				t, err := actions_service.PickTask(ctx, runner, requestKey, nil)
@@ -216,7 +323,7 @@ func (s *Service) FetchTask(
 		TasksVersion:    latestVersion,
 		AdditionalTasks: additionalTasks,
 	})
-	return res, nil
+	return res, task != nil, nil
 }
 
 func (*Service) FetchSingleTask(
