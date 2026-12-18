@@ -43,6 +43,10 @@
 		<table class="ui very basic striped table unstackable runner-list">
 			<thead>
 				<tr>
+					<th scope="col" data-sortt-asc="mostpreferred" data-sortt-desc="leastpreferred">
+						{{ctx.Locale.Tr "actions.runners.sort_order"}}
+						{{SortArrow "mostpreferred" "leastpreferred" .SortType true}}
+					</th>
 					<th scope="col" data-sortt-asc="alphabetically" data-sortt-desc="reversealphabetically">
 						{{ctx.Locale.Tr "actions.runners.name"}}
 						{{SortArrow "alphabetically" "reversealphabetically" .SortType false}}
@@ -68,6 +72,9 @@
 			<tbody>
 				{{range .Runners}}
 				<tr>
+					<td>
+						{{.SortOrder}}
+					</td>
 					<td>
 						<div class="tw-font-medium"><a href="{{$.Link}}/{{.ID}}" class="runner-action-link" tabindex="0">{{.Name}}</a></div>
 						<div class="tw-mt-1">{{.UUID}}</div>

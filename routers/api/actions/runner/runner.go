@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 	"time"
 
 	actions_model "forgejo.org/models/actions"
@@ -161,10 +160,10 @@ const maxFetchTaskQueries = 16
 // authentication path, and a runner too old to know about it is unaffected:
 // it sends the same request, and receives the same answer a little later.
 //
-// With [actions].FETCH_TASK_PREFERRED_LABEL and FETCH_TASK_PREFERENCE_DELAY
-// set, a runner that does not carry the preferred label pauses for the delay
-// before each attempt to claim, which gives a runner that does carry it first
-// refusal. See fetchTaskHeadStart for why that is the whole mechanism.
+// With [actions].FETCH_TASK_PREFERENCE_DELAY set, a runner pauses before each
+// attempt to claim for as long as its place in the runners' own order says it
+// should, which gives the runners ahead of it first refusal. See
+// fetchTaskHeadStart for why that is the whole mechanism.
 func (s *Service) FetchTask(
 	ctx context.Context,
 	req *connect.Request[runnerv1.FetchTaskRequest],
@@ -191,7 +190,14 @@ func (s *Service) FetchTask(
 	// contract exactly as it was.
 	deadline := time.Now().Add(wait)
 	shutdown := graceful.GetManager().IsShutdown()
-	headStart := fetchTaskHeadStart(runner)
+
+	// TAKEN ONCE FOR THE WHOLE REQUEST, not per wake. It is a count of the
+	// runners currently online and a request lives at most
+	// FETCH_TASK_WAIT_TIMEOUT, which is shorter than the minute it takes a
+	// runner to be called offline, so the answer cannot go far out of date
+	// within one hold - and one query per held request is a great deal
+	// cheaper than one per wake, which every job in the scope causes.
+	headStart := fetchTaskHeadStart(ctx, runner)
 
 	if err := pauseFetchTask(ctx, headStart, wait, deadline, shutdown); err != nil {
 		return nil, err
@@ -260,7 +266,7 @@ func (s *Service) FetchTask(
 }
 
 // fetchTaskHeadStart is how long this runner waits before it tries to claim,
-// so that a preferred runner gets first refusal.
+// so that the runners ahead of it in the order get first refusal.
 //
 // Forgejo has no notion of runner priority: runs-on is an AND-match on
 // labels, which decides whether a runner MAY take a job and never which of
@@ -270,30 +276,43 @@ func (s *Service) FetchTask(
 // queries first. That is a race, and on an estate with one fast machine and
 // two slow ones it is lost about as often as it is won.
 //
-// Delaying the slower runners is the whole mechanism, and it works because
-// CAPACITY IS ALREADY ENFORCED BY THE RUNNER, not here: forgejo-runner only
-// calls FetchTask when capacity - inProgressTasks > 0, so a saturated runner
-// holds no request, is subscribed to nothing, and cannot be woken. A
-// preferred runner with no free slot is therefore not in the race at all,
-// and the delay elapses with nobody having claimed, which is exactly the
-// overflow this is meant to allow. No capacity bookkeeping is needed on this
-// side, and none is done.
+// Each runner carries a sort_order, edited on its page. Delaying a runner by
+// one FETCH_TASK_PREFERENCE_DELAY for each GROUP of lower orders ahead of it
+// is the whole mechanism: the lowest group waits nothing and claims first,
+// the next waits one delay and gets what the first left, and so on down. Per
+// group rather than per runner, so that adding a second machine at the same
+// order does not push everything below it further away.
 //
-// The cost is bounded and one-sided: a preferred runner waits zero, and an
-// overflow job starts one delay later than it otherwise would. Set the delay
-// long enough to cover the preferred runner's query - milliseconds on a
-// local database - and short enough to be noise next to a job, which is the
-// range a second sits comfortably in.
-func fetchTaskHeadStart(runner *actions_model.ActionRunner) time.Duration {
-	label := setting.Actions.FetchTaskPreferredLabel
+// It works because CAPACITY IS ALREADY ENFORCED BY THE RUNNER, not here:
+// forgejo-runner only calls FetchTask when capacity - inProgressTasks > 0,
+// so a saturated runner holds no request, is subscribed to nothing, and
+// cannot be woken. A preferred runner with no free slot is therefore not in
+// the race at all, and the delay elapses with nobody having claimed, which
+// is exactly the overflow this is meant to allow. No capacity bookkeeping is
+// needed on this side, and none is done.
+//
+// The cost is bounded and one-sided: the first group waits zero, and a job
+// that overflows by one group starts one delay later than it otherwise
+// would. Set the delay long enough to cover the preferred runner's query -
+// milliseconds on a local database - and short enough to be noise next to a
+// job, which is the range a second sits comfortably in.
+//
+// A FAILED COUNT IS NOT A FAILED FETCH. The preference is an optimisation;
+// dispatch is not. If the query errors the runner is given no head start,
+// which degrades to the race Forgejo has always run rather than to a job
+// nobody picks up.
+func fetchTaskHeadStart(ctx context.Context, runner *actions_model.ActionRunner) time.Duration {
 	delay := setting.Actions.FetchTaskPreferenceDelay
-	if label == "" || delay <= 0 {
+	if delay <= 0 {
 		return 0
 	}
-	if slices.Contains(runner.AgentLabels, label) {
+
+	rank, err := actions_model.CountLowerRunnerOrders(ctx, runner)
+	if err != nil {
+		log.Error("CountLowerRunnerOrders for runner %d: %v", runner.ID, err)
 		return 0
 	}
-	return delay
+	return time.Duration(rank) * delay
 }
 
 // pauseFetchTask yields for d before a claim is attempted, without letting
