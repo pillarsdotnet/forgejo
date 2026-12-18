@@ -63,6 +63,15 @@ type ActionRunner struct {
 	AgentLabels []string `xorm:"TEXT"`
 	// Store if this is a runner that only ever get one single job assigned
 	Ephemeral bool `xorm:"ephemeral NOT NULL DEFAULT false"`
+	// SortOrder ranks this runner against the others that could take the same
+	// job: lower is tried first, and equal values are tried together. The
+	// COLUMN CANNOT BE CALLED "order", which is reserved in SQL.
+	//
+	// Zero for every runner until somebody says otherwise, which is the same
+	// as saying nothing: with one value in use there is nothing below it, so
+	// no runner is held back and dispatch is the race it was. See
+	// CountLowerRunnerOrders.
+	SortOrder int `xorm:"sort_order NOT NULL DEFAULT 0"`
 
 	Created timeutil.TimeStamp `xorm:"created"`
 	Updated timeutil.TimeStamp `xorm:"updated"`
@@ -253,8 +262,69 @@ func (opts FindRunnerOptions) ToOrders() string {
 		return "id DESC"
 	case "oldest":
 		return "id ASC"
+	case "mostpreferred":
+		return "sort_order ASC, name ASC"
+	case "leastpreferred":
+		return "sort_order DESC, name ASC"
 	}
-	return "last_online DESC"
+	// PREFERENCE FIRST AND NAME SECOND, which is the order the runners are
+	// tried in, so the page reads as the queue it describes. Name breaks the
+	// tie because runners sharing a sort_order are genuinely equal and any
+	// other tiebreak - last_online, id - would reshuffle the list under the
+	// reader for reasons that have nothing to do with preference.
+	return "sort_order ASC, name ASC"
+}
+
+// CountLowerRunnerOrders is how many distinct sort_order values below this
+// runner's are held by an online runner that could take the same job. It is
+// the runner's rank in the queue, and FetchTask multiplies it by
+// FETCH_TASK_PREFERENCE_DELAY to decide how long this runner gives way
+// before it tries to claim.
+//
+// DISTINCT, so the delay measures how many groups are ahead rather than how
+// many machines. Three runners sharing order 0 are one group, and a runner
+// at order 1 waits one delay behind all three rather than three.
+//
+// ONLINE ONLY, so a runner that has been switched off does not hold back
+// everything below it forever. A runner that is online but busy is still
+// counted, and that is deliberate: forgejo-runner asks for work only while
+// it has free capacity, so a saturated runner is not holding a request, is
+// subscribed to nothing, and cannot claim. The delay elapses with nobody
+// having taken the job and it overflows, which is the wanted behaviour and
+// needs no capacity bookkeeping here.
+//
+// THE SCOPE IS THE SET OF RUNNERS THAT CONTEND, not every runner on the
+// instance, so one tenant's numbering cannot delay another tenant's runner.
+// A repo runner contends with the repo's own runners, its owner's, and the
+// instance's global ones; an owner runner with its own, its repositories'
+// and the global ones; a global runner with everything, because a global
+// runner can take any job.
+func CountLowerRunnerOrders(ctx context.Context, r *ActionRunner) (int, error) {
+	// Soft-deleted rows keep their sort_order and their last_online, and are
+	// left out by the ActionRunner passed to Count rather than by anything
+	// here: xorm reads the bean's "deleted" tag and adds the condition
+	// itself. Measured, because its Count does not advertise that the way
+	// its Find does. A Table("action_runner") query instead of a bean one
+	// would silently start counting dead runners.
+	cond := builder.NewCond().
+		And(builder.Gt{"last_online": time.Now().Add(-RunnerOfflineTime).Unix()}).
+		And(builder.Lt{"sort_order": r.SortOrder})
+
+	switch {
+	case r.RepoID != 0:
+		cond = cond.And(builder.NewCond().
+			Or(builder.Eq{"repo_id": 0, "owner_id": 0}).
+			Or(builder.Eq{"repo_id": r.RepoID}).
+			Or(builder.Eq{"owner_id": builder.Select("owner_id").From("repository").Where(builder.Eq{"id": r.RepoID})}))
+	case r.OwnerID != 0:
+		cond = cond.And(builder.NewCond().
+			Or(builder.Eq{"repo_id": 0, "owner_id": 0}).
+			Or(builder.Eq{"owner_id": r.OwnerID}).
+			Or(builder.In("repo_id", builder.Select("id").From("repository").Where(builder.Eq{"owner_id": r.OwnerID}))))
+	}
+
+	count, err := db.GetEngine(ctx).Where(cond).Distinct("sort_order").Count(new(ActionRunner))
+	return int(count), err
 }
 
 // GetRunnerByUUID returns a runner via uuid

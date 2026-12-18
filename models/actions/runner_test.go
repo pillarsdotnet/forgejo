@@ -5,6 +5,7 @@ package actions
 import (
 	"encoding/binary"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -594,4 +595,132 @@ func TestUpdateRunner(t *testing.T) {
 		assert.Zero(t, runner.RepoID)
 		assert.Equal(t, "old name", runner.Name)
 	})
+}
+
+// uniqueRunnerUUID hands out a fresh UUID per inserted runner, because the
+// column is UNIQUE and several of these tests want two runners that differ
+// only in their place in the order.
+var uniqueRunnerUUID atomic.Int64
+
+// newOnlineRunner inserts a runner that counts as online right now, with the
+// given scope and place in the order.
+func newOnlineRunner(t *testing.T, name string, ownerID, repoID int64, sortOrder int) *ActionRunner {
+	t.Helper()
+	runner := &ActionRunner{
+		UUID:       fmt.Sprintf("00000000-0000-0000-0000-%012d", uniqueRunnerUUID.Add(1)),
+		Name:       name,
+		OwnerID:    ownerID,
+		RepoID:     repoID,
+		SortOrder:  sortOrder,
+		LastOnline: timeutil.TimeStampNow(),
+	}
+	runner.GenerateToken()
+	require.NoError(t, CreateRunner(t.Context(), runner))
+	return runner
+}
+
+func TestCountLowerRunnerOrders(t *testing.T) {
+	// Every runner in the fixtures was last online in 2024 or never, so none
+	// of them is online now and the counts below are only ever about the
+	// runners each subtest inserts for itself.
+	count := func(t *testing.T, r *ActionRunner) int {
+		t.Helper()
+		n, err := CountLowerRunnerOrders(t.Context(), r)
+		require.NoError(t, err)
+		return n
+	}
+
+	t.Run("only the runners that contend are counted", func(t *testing.T) {
+		require.NoError(t, unittest.PrepareTestDatabase())
+		repo1 := unittest.AssertExistsAndLoadBean(t, &repo.Repository{ID: 1})
+		require.EqualValues(t, 2, repo1.OwnerID, "this test reads repo 1 as belonging to user 2")
+
+		global := newOnlineRunner(t, "global", 0, 0, 0)
+		ofUser2 := newOnlineRunner(t, "of-user2", 2, 0, 5)
+		ofRepo1 := newOnlineRunner(t, "of-repo1", 0, repo1.ID, 10)
+		// Another account's runner, numbered ahead of everything. It must
+		// not hold back a runner it can never take a job from.
+		ofUser1 := newOnlineRunner(t, "of-user1", 1, 0, -1)
+
+		assert.Equal(t, 2, count(t, ofRepo1),
+			"a repo runner waits for the global runner and its owner's")
+		assert.Equal(t, 1, count(t, ofUser2),
+			"an owner runner waits for the global runner; 10 is below it, not ahead")
+		assert.Equal(t, 1, count(t, global),
+			"a global runner can take any job, so every account's runners are ahead of it")
+		assert.Equal(t, 0, count(t, ofUser1),
+			"user 2's numbering must be invisible to user 1, online or not")
+	})
+
+	t.Run("an unnumbered estate makes nobody wait", func(t *testing.T) {
+		require.NoError(t, unittest.PrepareTestDatabase())
+
+		first := newOnlineRunner(t, "first", 0, 0, 0)
+		second := newOnlineRunner(t, "second", 0, 0, 0)
+		third := newOnlineRunner(t, "third", 2, 0, 0)
+
+		// This is the state every instance is in after the migration, and
+		// it has to be the state that changes nothing.
+		for _, runner := range []*ActionRunner{first, second, third} {
+			assert.Equal(t, 0, count(t, runner), runner.Name)
+		}
+	})
+
+	t.Run("runners sharing an order are one group", func(t *testing.T) {
+		require.NoError(t, unittest.PrepareTestDatabase())
+
+		newOnlineRunner(t, "global", 0, 0, 0)
+		behind := newOnlineRunner(t, "behind", 0, 0, 5)
+		assert.Equal(t, 1, count(t, behind))
+
+		// A second machine at the same order must not push the one behind
+		// it further away: the delay counts groups, not machines.
+		newOnlineRunner(t, "global-twin", 0, 0, 0)
+		assert.Equal(t, 1, count(t, behind))
+	})
+
+	t.Run("an offline runner holds nobody back", func(t *testing.T) {
+		require.NoError(t, unittest.PrepareTestDatabase())
+
+		newOnlineRunner(t, "global", 0, 0, 0)
+		behind := newOnlineRunner(t, "behind", 0, 0, 5)
+		decommissioned := newOnlineRunner(t, "decommissioned", 0, 0, -20)
+		assert.Equal(t, 2, count(t, behind), "while it is online it is a group ahead")
+
+		decommissioned.LastOnline = timeutil.TimeStampNow().AddDuration(-2 * RunnerOfflineTime)
+		require.NoError(t, UpdateRunner(t.Context(), decommissioned, "last_online"))
+		assert.Equal(t, 1, count(t, behind), "switched off, it must not stall everything below it")
+	})
+
+	t.Run("a deleted runner holds nobody back", func(t *testing.T) {
+		require.NoError(t, unittest.PrepareTestDatabase())
+
+		newOnlineRunner(t, "global", 0, 0, 0)
+		behind := newOnlineRunner(t, "behind", 0, 0, 5)
+		gone := newOnlineRunner(t, "gone", 0, 0, -20)
+		assert.Equal(t, 2, count(t, behind))
+
+		// Soft-deleted rows keep their sort_order and their last_online, so
+		// nothing but xorm's own handling of the "deleted" tag keeps them
+		// out of the count. This is here to catch the day somebody counts
+		// against the table name instead of against the bean.
+		require.NoError(t, DeleteRunner(t.Context(), gone))
+		assert.Equal(t, 1, count(t, behind))
+	})
+}
+
+func TestUpdateRunnerSortOrder(t *testing.T) {
+	require.NoError(t, unittest.PrepareTestDatabase())
+
+	runner := newOnlineRunner(t, "demoted", 0, 0, 7)
+	unittest.AssertExistsAndLoadBean(t, &ActionRunner{ID: runner.ID, SortOrder: 7})
+
+	// BACK TO ZERO IS THE CASE THAT CAN SILENTLY FAIL: xorm leaves a
+	// zero-valued field out of an UPDATE unless the column is named, and
+	// zero is the value an admin sets to put a runner back at the front.
+	runner.SortOrder = 0
+	require.NoError(t, UpdateRunner(t.Context(), runner, "name", "description", "sort_order"))
+
+	stored := unittest.AssertExistsAndLoadBean(t, &ActionRunner{ID: runner.ID})
+	assert.Equal(t, 0, stored.SortOrder)
 }

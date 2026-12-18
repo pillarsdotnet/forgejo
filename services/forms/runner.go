@@ -28,7 +28,15 @@ func (f *CreateRunnerForm) Validate(req *http.Request, errs binding.Errors) bind
 type EditRunnerForm struct {
 	RunnerName        string `binding:"Required;MaxSize(255)"`
 	RunnerDescription string
-	RegenerateToken   bool
+	// RunnerSortOrder ranks this runner against the others that could take
+	// the same job; lower is tried first. Not Required, because an empty
+	// field binds to 0 and 0 is the value that means "say nothing", so a
+	// cleared box is an answer rather than a mistake. Unbounded on purpose:
+	// it is only ever compared, never counted with, and leaving negatives
+	// available means a runner can be promoted ahead of the pack without
+	// renumbering the pack.
+	RunnerSortOrder int
+	RegenerateToken bool
 }
 
 // Validate validates the submitted form.

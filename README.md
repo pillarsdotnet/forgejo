@@ -1,7 +1,7 @@
 > [!IMPORTANT]
 > **This is a fork, not Forgejo.** Upstream is
 > [codeberg.org/forgejo/forgejo](https://codeberg.org/forgejo/forgejo); report bugs
-> and ask questions there, not here, unless they are about the three commits below.
+> and ask questions there, not here, unless they are about the changes below.
 >
 > It carries three changes on top of an upstream release, for one instance,
 > `forgejo.bobbalisa.org`:
@@ -16,11 +16,18 @@
 >   instead of answering "nothing to do" at once. Nothing pushes a job to a runner, so
 >   without this the runner's `fetch_interval` is the whole latency of starting a job
 >   and the whole cost of an idle one.
-> - **One runner can be given first refusal on a job**
->   (`FETCH_TASK_PREFERRED_LABEL`, `FETCH_TASK_PREFERENCE_DELAY`), so a fast machine
->   takes what it has capacity for and smaller ones take the overflow.
+> - **Runners are tried in an order you set** (`FETCH_TASK_PREFERENCE_DELAY`), so a
+>   fast machine takes what it has capacity for and smaller ones take the overflow.
+>   Each runner carries an integer order, edited on its own page under Settings ->
+>   Actions -> Runners; the lowest number is offered a job first, runners sharing a
+>   number are offered it together, and each group behind waits one delay. The order
+>   lives in the database, so it is UI state rather than anything `app.ini` or an
+>   Ansible role can set.
 >
-> All three default to off and change nothing until configured.
+> All three default to off and change nothing until configured. Only the runner order
+> touches the schema, and it adds one column with a default of zero; an instance this
+> fork has migrated will refuse to start an unpatched Forgejo until that migration's
+> row is deleted from `forgejo_migration`, which the migration file spells out.
 >
 > **These changes will not be offered upstream, and should not be.** They are
 > partially authored by a large language model, which their `Co-Authored-By` trailers
