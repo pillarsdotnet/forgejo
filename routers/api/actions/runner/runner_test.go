@@ -5,7 +5,9 @@ package runner
 
 import (
 	"context"
+	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 	"forgejo.org/models/unittest"
 	"forgejo.org/modules/setting"
 	"forgejo.org/modules/test"
+	"forgejo.org/modules/timeutil"
 
 	runnerv1 "code.forgejo.org/forgejo/actions-proto/runner/v1"
 	"connectrpc.com/connect"
@@ -250,31 +253,50 @@ func TestFetchTaskWait(t *testing.T) {
 	})
 }
 
+// onlineRunnerAt inserts a global runner that counts as online right now and
+// sits at the given place in the order, so a test can put something ahead of
+// the runner it is about to call FetchTask as.
+func onlineRunnerAt(t *testing.T, name string, sortOrder int) *actions_model.ActionRunner {
+	t.Helper()
+	runner := &actions_model.ActionRunner{
+		UUID:       fmt.Sprintf("00000000-0000-0000-0000-%012d", nextRunnerUUID.Add(1)),
+		Name:       name,
+		SortOrder:  sortOrder,
+		LastOnline: timeutil.TimeStampNow(),
+	}
+	runner.GenerateToken()
+	require.NoError(t, actions_model.CreateRunner(t.Context(), runner))
+	return runner
+}
+
+var nextRunnerUUID atomic.Int64
+
 func TestFetchTaskHeadStart(t *testing.T) {
-	runner := &actions_model.ActionRunner{AgentLabels: []string{"docker", "homelab"}}
-	other := &actions_model.ActionRunner{AgentLabels: []string{"docker", "acermagic"}}
+	require.NoError(t, unittest.PrepareTestDatabase())
 
-	// Each setting on its own is inert, so a half-configured instance behaves
-	// exactly as an unconfigured one rather than delaying every runner.
-	t.Run("a delay with no label prefers nobody", func(t *testing.T) {
-		defer test.MockVariableValue(&setting.Actions.FetchTaskPreferredLabel, "")()
-		defer test.MockVariableValue(&setting.Actions.FetchTaskPreferenceDelay, time.Second)()
-		assert.Zero(t, fetchTaskHeadStart(other))
-	})
+	// None of the fixture runners has been online since 2024, so these three
+	// are the whole field.
+	onlineRunnerAt(t, "first", 0)
+	onlineRunnerAt(t, "first-twin", 0)
+	onlineRunnerAt(t, "second", 5)
+	third := &actions_model.ActionRunner{SortOrder: 9, LastOnline: timeutil.TimeStampNow()}
 
-	t.Run("a label with no delay prefers nobody", func(t *testing.T) {
-		defer test.MockVariableValue(&setting.Actions.FetchTaskPreferredLabel, "homelab")()
+	t.Run("a zero delay prefers nobody", func(t *testing.T) {
+		// The one setting that arms the mechanism. Without it the runners
+		// keep their numbers and nothing acts on them, so an instance that
+		// has not asked for this behaves exactly as an unpatched one.
 		defer test.MockVariableValue(&setting.Actions.FetchTaskPreferenceDelay, 0)()
-		assert.Zero(t, fetchTaskHeadStart(other))
+		assert.Zero(t, fetchTaskHeadStart(t.Context(), third))
 	})
 
-	t.Run("holds back only the runners without the label", func(t *testing.T) {
-		defer test.MockVariableValue(&setting.Actions.FetchTaskPreferredLabel, "homelab")()
+	t.Run("one delay for each group ahead", func(t *testing.T) {
 		defer test.MockVariableValue(&setting.Actions.FetchTaskPreferenceDelay, time.Second)()
 
-		assert.Zero(t, fetchTaskHeadStart(runner),
-			"the preferred runner must never be delayed")
-		assert.Equal(t, time.Second, fetchTaskHeadStart(other))
+		assert.Zero(t, fetchTaskHeadStart(t.Context(), &actions_model.ActionRunner{SortOrder: 0}),
+			"the first group must never be delayed")
+		assert.Equal(t, time.Second, fetchTaskHeadStart(t.Context(), &actions_model.ActionRunner{SortOrder: 5}),
+			"two machines share order 0, and they are one group, not two")
+		assert.Equal(t, 2*time.Second, fetchTaskHeadStart(t.Context(), third))
 	})
 }
 
@@ -283,6 +305,10 @@ func TestFetchTaskPreference(t *testing.T) {
 
 	service := &Service{}
 	runner := unittest.AssertExistsAndLoadBean(t, &actions_model.ActionRunner{ID: 12345678})
+
+	// One group ahead of the runner under test whenever it is given an order
+	// above zero, and none when it is left at zero.
+	onlineRunnerAt(t, "preferred", 0)
 
 	fetch := func(ctx context.Context, knownVersion int64) (*connect.Response[runnerv1.FetchTaskResponse], error) {
 		return service.FetchTask(
@@ -295,33 +321,31 @@ func TestFetchTaskPreference(t *testing.T) {
 	version, err := actions_model.GetTasksVersionByScope(t.Context(), 0, 0)
 	require.NoError(t, err)
 
-	t.Run("a runner without the label yields before it claims", func(t *testing.T) {
+	t.Run("a runner behind another yields before it claims", func(t *testing.T) {
 		// The wait is off, so the whole of the elapsed time is the head
 		// start and nothing else can account for it.
 		defer test.MockVariableValue(&setting.Actions.FetchTaskWaitTimeout, 0)()
-		defer test.MockVariableValue(&setting.Actions.FetchTaskPreferredLabel, "homelab")()
 		defer test.MockVariableValue(&setting.Actions.FetchTaskPreferenceDelay, 300*time.Millisecond)()
-		defer test.MockVariableValue(&runner.AgentLabels, []string{"docker"})()
+		defer test.MockVariableValue(&runner.SortOrder, 5)()
 
 		started := time.Now()
 		res, err := fetch(t.Context(), version)
 		require.NoError(t, err)
 		assert.Equal(t, version, res.Msg.TasksVersion)
 		assert.GreaterOrEqual(t, time.Since(started), 300*time.Millisecond,
-			"an unpreferred runner should have given the preferred one its head start")
+			"a runner behind another should have given it its head start")
 	})
 
-	t.Run("a runner with the label claims at once", func(t *testing.T) {
+	t.Run("a runner in the first group claims at once", func(t *testing.T) {
 		defer test.MockVariableValue(&setting.Actions.FetchTaskWaitTimeout, 0)()
-		defer test.MockVariableValue(&setting.Actions.FetchTaskPreferredLabel, "homelab")()
 		defer test.MockVariableValue(&setting.Actions.FetchTaskPreferenceDelay, 5*time.Second)()
-		defer test.MockVariableValue(&runner.AgentLabels, []string{"docker", "homelab"})()
+		defer test.MockVariableValue(&runner.SortOrder, 0)()
 
 		started := time.Now()
 		_, err := fetch(t.Context(), version)
 		require.NoError(t, err)
 		assert.Less(t, time.Since(started), time.Second,
-			"the preferred runner must not pay the delay it imposes on the others")
+			"the first group must not pay the delay it imposes on the others")
 	})
 
 	t.Run("the head start comes out of the wait, never past it", func(t *testing.T) {
@@ -330,9 +354,8 @@ func TestFetchTaskPreference(t *testing.T) {
 		// fetch_timeout is set against.
 		const wait = 400 * time.Millisecond
 		defer test.MockVariableValue(&setting.Actions.FetchTaskWaitTimeout, wait)()
-		defer test.MockVariableValue(&setting.Actions.FetchTaskPreferredLabel, "homelab")()
 		defer test.MockVariableValue(&setting.Actions.FetchTaskPreferenceDelay, 30*time.Second)()
-		defer test.MockVariableValue(&runner.AgentLabels, []string{"docker"})()
+		defer test.MockVariableValue(&runner.SortOrder, 5)()
 
 		started := time.Now()
 		_, err := fetch(t.Context(), version)
@@ -345,9 +368,8 @@ func TestFetchTaskPreference(t *testing.T) {
 
 	t.Run("gives up when the client does mid-yield", func(t *testing.T) {
 		defer test.MockVariableValue(&setting.Actions.FetchTaskWaitTimeout, 0)()
-		defer test.MockVariableValue(&setting.Actions.FetchTaskPreferredLabel, "homelab")()
 		defer test.MockVariableValue(&setting.Actions.FetchTaskPreferenceDelay, time.Minute)()
-		defer test.MockVariableValue(&runner.AgentLabels, []string{"docker"})()
+		defer test.MockVariableValue(&runner.SortOrder, 5)()
 
 		ctx, cancel := context.WithCancel(t.Context())
 		errs := make(chan error, 1)

@@ -13,6 +13,11 @@
 				<label for="description">{{ctx.Locale.Tr "actions.runners.edit_runner.description_label"}}</label>
 				<textarea id="description" name="runner_description" {{if .Err_RunnerDescription}}class="error"{{end}}>{{.Runner.Description}}</textarea>
 			</div>
+			<div class="form-field">
+				<label for="sort_order">{{ctx.Locale.Tr "actions.runners.edit_runner.sort_order_label"}}</label>
+				<input id="sort_order" name="runner_sort_order" type="number" step="1" value="{{.Runner.SortOrder}}" aria-describedby="sort_order_help" {{if .Err_RunnerSortOrder}}class="error"{{end}}>
+				<p class="help" id="sort_order_help">{{ctx.Locale.Tr "actions.runners.edit_runner.sort_order_help"}}</p>
+			</div>
 		</fieldset>
 		<fieldset>
 			<legend>{{ctx.Locale.Tr "actions.runners.edit_runner.properties_options"}}</legend>

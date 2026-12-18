@@ -18,6 +18,7 @@ import (
 
 	"github.com/PuerkitoBio/goquery"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestRunnerModification(t *testing.T) {
@@ -274,5 +275,71 @@ func TestRunnerVisibility(t *testing.T) {
 				}
 			})
 		}
+	})
+}
+
+func TestRunnerSortOrder(t *testing.T) {
+	defer unittest.OverrideFixtures("tests/integration/fixtures/TestRunnerModification")()
+	defer tests.PrepareTestEnv(t)()
+
+	user := unittest.AssertExistsAndLoadBean(t, &user_model.User{ID: 2})
+	runner := unittest.AssertExistsAndLoadBean(t, &actions_model.ActionRunner{ID: 1001, OwnerID: user.ID})
+	baseURL := "/user/settings/actions/runners"
+	editURL := fmt.Sprintf("%s/%d/edit", baseURL, runner.ID)
+	sess := loginUser(t, user.Name)
+
+	save := func(t *testing.T, sortOrder string) {
+		t.Helper()
+		req := NewRequestWithValues(t, "POST", editURL, map[string]string{
+			"runner_name":        runner.Name,
+			"runner_description": runner.Description,
+			"runner_sort_order":  sortOrder,
+		})
+		sess.MakeRequest(t, req, http.StatusSeeOther)
+	}
+
+	t.Run("the form saves an order and shows it back", func(t *testing.T) {
+		defer tests.PrintCurrentTest(t)()
+
+		save(t, "42")
+		unittest.AssertExistsAndLoadBean(t, &actions_model.ActionRunner{ID: runner.ID, SortOrder: 42})
+
+		req := NewRequest(t, "GET", editURL)
+		doc := NewHTMLParser(t, sess.MakeRequest(t, req, http.StatusOK).Body)
+		value, ok := doc.doc.Find(`input[name="runner_sort_order"]`).Attr("value")
+		assert.True(t, ok, "the edit form should carry the order it saved")
+		assert.Equal(t, "42", value)
+	})
+
+	t.Run("an order can be taken back to zero", func(t *testing.T) {
+		defer tests.PrintCurrentTest(t)()
+
+		// The case a column list can silently drop, because zero is the
+		// value an UPDATE leaves out unless it is named.
+		save(t, "0")
+		unittest.AssertExistsAndLoadBean(t, &actions_model.ActionRunner{ID: runner.ID}, "sort_order = 0")
+	})
+
+	t.Run("a negative order promotes without renumbering the rest", func(t *testing.T) {
+		defer tests.PrintCurrentTest(t)()
+
+		save(t, "-5")
+
+		req := NewRequest(t, "GET", baseURL)
+		doc := NewHTMLParser(t, sess.MakeRequest(t, req, http.StatusOK).Body)
+		rows := doc.doc.Find(".runner-list tbody tr")
+		require.Positive(t, rows.Length())
+
+		var headers []string
+		doc.doc.Find(".runner-list thead th").Each(func(_ int, th *goquery.Selection) {
+			headers = append(headers, strings.Join(strings.Fields(th.Text()), " "))
+		})
+		assert.Equal(t, []string{"Order", "Name", "Labels", "Type", "Status", "Edit", "Delete"}, headers,
+			"the column order is what tests/e2e/runner-management.test.e2e.ts asserts as an accessible name")
+
+		first := rows.First()
+		assert.Equal(t, "-5", strings.TrimSpace(first.Find("td").First().Text()),
+			"the list leads with the order, and the lowest order leads the list")
+		assert.Contains(t, first.Text(), runner.Name)
 	})
 }

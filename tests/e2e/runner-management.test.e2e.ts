@@ -30,8 +30,9 @@ test.describe('Runners of user2', () => {
 
     // We cannot assert the length of the table because it's influenced by global fixtures. It also changes depending on
     // the ordering of tests.
-    await expect(rows.nth(0)).toHaveAccessibleName('Name Labels Type Status Edit Delete');
+    await expect(rows.nth(0)).toHaveAccessibleName('Order Name Labels Type Status Edit Delete');
     await expect(page.locator('tbody tr:has-text("3a20ad8d-d5d6-4b7b-ba55-841ac8264c17")')).toMatchAriaSnapshot(`
+      - cell "0"
       - cell "runner-2 3a20ad8d-d5d6-4b7b-ba55-841ac8264c17":
         - link "runner-2":
           - /url: /user/settings/actions/runners/719932
@@ -42,6 +43,7 @@ test.describe('Runners of user2', () => {
       - cell "Delete runner-2"
     `);
     await expect(page.locator('tbody tr:has-text("1ef59b64-93b7-4ad4-ade4-21ca13db49c0")')).toMatchAriaSnapshot(`
+      - cell "0"
       - cell "runner-4 1ef59b64-93b7-4ad4-ade4-21ca13db49c0":
         - link "runner-4":
           - /url: /user/settings/actions/runners/719934
@@ -150,6 +152,7 @@ test.describe('Runners of user2', () => {
     await page.getByRole('link', {name: 'List of runners', exact: true}).click();
 
     await expect(page.locator(`tbody tr:has-text("${runnerUUID}")`)).toMatchAriaSnapshot(`
+      - cell "0"
       - cell "runner-991301 ${runnerUUID}":
         - link "runner-991301":
           - /url: /user/settings/actions/runners/\\d+/
@@ -302,8 +305,9 @@ test.describe('Global runners', () => {
 
     // We cannot assert the length of the table because it's influenced by global fixtures. It also changes depending on
     // the ordering of tests.
-    await expect(rows.nth(0)).toHaveAccessibleName('Name Labels Type Status Edit Delete');
+    await expect(rows.nth(0)).toHaveAccessibleName('Order Name Labels Type Status Edit Delete');
     await expect(page.locator('tbody tr:has-text("8f940b0b-32a2-479a-9d48-06ab8d8a0b90")')).toMatchAriaSnapshot(`
+      - cell "0"
       - cell "runner-1 8f940b0b-32a2-479a-9d48-06ab8d8a0b90":
         - link "runner-1":
           - /url: /admin/actions/runners/719931
@@ -314,6 +318,7 @@ test.describe('Global runners', () => {
       - cell "Delete runner-1"
     `);
     await expect(page.locator('tbody tr:has-text("3a20ad8d-d5d6-4b7b-ba55-841ac8264c17")')).toMatchAriaSnapshot(`
+      - cell "0"
       - cell "runner-2 3a20ad8d-d5d6-4b7b-ba55-841ac8264c17":
         - link "runner-2":
           - /url: /admin/actions/runners/719932
@@ -324,6 +329,7 @@ test.describe('Global runners', () => {
       - cell "Delete runner-2"
     `);
     await expect(page.locator('tbody tr:has-text("11c9a6da-0a92-46ea-a4f1-b6c98f8c781c")')).toMatchAriaSnapshot(`
+      - cell "0"
       - cell "runner-3 11c9a6da-0a92-46ea-a4f1-b6c98f8c781c":
         - link "runner-3":
           - /url: /admin/actions/runners/719933
@@ -334,6 +340,7 @@ test.describe('Global runners', () => {
       - cell "Delete runner-3"
     `);
     await expect(page.locator('tbody tr:has-text("1ef59b64-93b7-4ad4-ade4-21ca13db49c0")')).toMatchAriaSnapshot(`
+      - cell "0"
       - cell "runner-4 1ef59b64-93b7-4ad4-ade4-21ca13db49c0":
         - link "runner-4":
           - /url: /admin/actions/runners/719934
@@ -344,6 +351,7 @@ test.describe('Global runners', () => {
       - cell "Delete runner-4"
     `);
     await expect(page.locator('tbody tr:has-text("69d29449-1de5-4d17-845d-e3ae11a04a1b")')).toMatchAriaSnapshot(`
+      - cell "0"
       - cell "runner-5 69d29449-1de5-4d17-845d-e3ae11a04a1b":
         - link "runner-5":
           - /url: /admin/actions/runners/719935
@@ -354,6 +362,7 @@ test.describe('Global runners', () => {
       - cell "Delete runner-5"
     `);
     await expect(page.locator('tbody tr:has-text("9da25fbb-89a5-4520-a35a-d55fc94e4b76")')).toMatchAriaSnapshot(`
+      - cell "0"
       - cell "runner-6 9da25fbb-89a5-4520-a35a-d55fc94e4b76":
         - link "runner-6":
           - /url: /admin/actions/runners/719936
@@ -364,6 +373,7 @@ test.describe('Global runners', () => {
       - cell "Delete runner-6"
     `);
     await expect(page.locator('tbody tr:has-text("d935307e-1d2d-4b61-8885-bc8a1c52c269")')).toMatchAriaSnapshot(`
+      - cell "0"
       - cell "runner-7 d935307e-1d2d-4b61-8885-bc8a1c52c269":
         - link "runner-7":
           - /url: /admin/actions/runners/719937
@@ -465,6 +475,7 @@ test.describe('Global runners', () => {
     await page.getByRole('link', {name: 'List of runners', exact: true}).click();
 
     await expect(page.locator(`tbody tr:has-text("${runnerUUID}")`)).toMatchAriaSnapshot(`
+      - cell "0"
       - cell "runner-473465 ${runnerUUID}":
         - link "runner-473465":
           - /url: /admin/actions/runners/\\d+/
@@ -575,8 +586,9 @@ test.describe('Organization runners', () => {
 
     // We cannot assert the length of the table because it's influenced by global fixtures. It also changes depending on
     // the ordering of tests.
-    await expect(rows.nth(0)).toHaveAccessibleName('Name Labels Type Status Edit Delete');
+    await expect(rows.nth(0)).toHaveAccessibleName('Order Name Labels Type Status Edit Delete');
     await expect(page.locator('tbody tr:has-text("8f940b0b-32a2-479a-9d48-06ab8d8a0b90")')).toMatchAriaSnapshot(`
+      - cell "0"
       - cell "runner-1 8f940b0b-32a2-479a-9d48-06ab8d8a0b90":
         - link "runner-1":
           - /url: /org/org3/settings/actions/runners/719931
@@ -587,6 +599,7 @@ test.describe('Organization runners', () => {
       - cell "Delete runner-1"
     `);
     await expect(page.locator('tbody tr:has-text("1ef59b64-93b7-4ad4-ade4-21ca13db49c0")')).toMatchAriaSnapshot(`
+      - cell "0"
       - cell "runner-4 1ef59b64-93b7-4ad4-ade4-21ca13db49c0":
         - link "runner-4":
           - /url: /org/org3/settings/actions/runners/719934
@@ -695,8 +708,9 @@ test.describe('Repository runners', () => {
 
     // We cannot assert the length of the table because it's influenced by global fixtures. It also changes depending on
     // the ordering of tests.
-    await expect(rows.nth(0)).toHaveAccessibleName('Name Labels Type Status Edit Delete');
+    await expect(rows.nth(0)).toHaveAccessibleName('Order Name Labels Type Status Edit Delete');
     await expect(page.locator('tbody tr:has-text("3a20ad8d-d5d6-4b7b-ba55-841ac8264c17")')).toMatchAriaSnapshot(`
+      - cell "0"
       - cell "runner-2 3a20ad8d-d5d6-4b7b-ba55-841ac8264c17":
         - link "runner-2":
           - /url: /user2/test_workflows/settings/actions/runners/719932
@@ -707,6 +721,7 @@ test.describe('Repository runners', () => {
       - cell
     `);
     await expect(page.locator('tbody tr:has-text("1ef59b64-93b7-4ad4-ade4-21ca13db49c0")')).toMatchAriaSnapshot(`
+      - cell "0"
       - cell "runner-4 1ef59b64-93b7-4ad4-ade4-21ca13db49c0":
         - link "runner-4":
           - /url: /user2/test_workflows/settings/actions/runners/719934
@@ -717,6 +732,7 @@ test.describe('Repository runners', () => {
       - cell
     `);
     await expect(page.locator('tbody tr:has-text("9da25fbb-89a5-4520-a35a-d55fc94e4b76")')).toMatchAriaSnapshot(`
+      - cell "0"
       - cell "runner-6 9da25fbb-89a5-4520-a35a-d55fc94e4b76":
         - link "runner-6":
           - /url: /user2/test_workflows/settings/actions/runners/719936

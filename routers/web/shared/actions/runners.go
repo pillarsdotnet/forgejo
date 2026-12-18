@@ -394,6 +394,7 @@ func RunnerEditPost(ctx *context.Context) {
 	form := web.GetForm(ctx).(*forms.EditRunnerForm)
 	runner.Name = form.RunnerName
 	runner.Description = form.RunnerDescription
+	runner.SortOrder = form.RunnerSortOrder
 
 	if ctx.HasError() {
 		ctx.HTML(http.StatusOK, rCtx.RunnerEditTemplate)
@@ -401,7 +402,7 @@ func RunnerEditPost(ctx *context.Context) {
 	}
 
 	if !form.RegenerateToken {
-		err = actions_model.UpdateRunner(ctx, runner, "name", "description")
+		err = actions_model.UpdateRunner(ctx, runner, "name", "description", "sort_order")
 		if err != nil {
 			log.Warn("RunnerEditPost.UpdateRunner failed: %v, url: %s", err, ctx.Req.URL)
 			ctx.Flash.Warning(ctx.Tr("actions.runners.update_runner.failed"))
@@ -417,7 +418,7 @@ func RunnerEditPost(ctx *context.Context) {
 	}
 
 	runner.GenerateToken()
-	err = actions_model.UpdateRunner(ctx, runner, "name", "description", "token_hash", "token_salt")
+	err = actions_model.UpdateRunner(ctx, runner, "name", "description", "sort_order", "token_hash", "token_salt")
 	if err != nil {
 		log.Warn("RunnerEditPost.UpdateRunner failed: %v, url: %s", err, ctx.Req.URL)
 		ctx.Flash.Warning(ctx.Tr("actions.runners.update_runner.failed"))
