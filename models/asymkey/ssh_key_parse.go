@@ -260,6 +260,13 @@ func SSHNativeParsePublicKey(keyLine string) (string, int, error) {
 		return "ecdsa-sk", 256, nil
 	case ssh.KeyAlgoSKED25519:
 		return "ed25519-sk", 256, nil
+	case ssh.KeyAlgoMLDSA44Ed25519:
+		// ML-DSA-44 + Ed25519, the composite algorithm of
+		// draft-ietf-sshm-composite-sigs. Both halves are fixed size, so
+		// there is nothing to measure: the 256 is the Ed25519 half, which
+		// is the weaker of the two and so the one a minimum has to be
+		// stated against.
+		return "mldsa44-ed25519", 256, nil
 	}
 	return "", 0, fmt.Errorf("unsupported key length detection for type: %s", pkey.Type())
 }
