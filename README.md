@@ -29,6 +29,18 @@
 > fork has migrated will refuse to start an unpatched Forgejo until that migration's
 > row is deleted from `forgejo_migration`, which the migration file spells out.
 >
+> **A fourth commit changes no behaviour and is the one most likely to conflict.**
+> `make lint-go` was broken on this fork's own machines, and not by a finding:
+> `golangci-lint` v2.12.1, which upstream pins, panics in `staticcheck`'s IR builder
+> on Go 1.27's `internal/poll` and runs no linters at all. Bumping the pin to v2.16.0
+> makes it run, and what it then reported was 30 findings in upstream's code that had
+> been invisible while it crashed. They are fixed here -- 26 mechanical `strings.Cut`
+> and `errors.AsType` rewrites from `golangci-lint --fix`, and three `//nolint`
+> directives on API converters that must keep filling in a deprecated field. None of
+> it is this instance's own code, so every line is a rebase conflict waiting for the
+> day upstream fixes the same findings differently. It is carried anyway, because a
+> lint target nobody can run is a lint target nobody runs.
+>
 > **These changes will not be offered upstream, and should not be.** They are
 > partially authored by a large language model, which their `Co-Authored-By` trailers
 > record. Forgejo's own `CONTRIBUTING.md` states that the project "does not accept any
