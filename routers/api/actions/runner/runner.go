@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"time"
 
 	actions_model "forgejo.org/models/actions"
@@ -159,6 +160,11 @@ const maxFetchTaskQueries = 16
 // new transport. It therefore needs no protocol change and no new
 // authentication path, and a runner too old to know about it is unaffected:
 // it sends the same request, and receives the same answer a little later.
+//
+// With [actions].FETCH_TASK_PREFERRED_LABEL and FETCH_TASK_PREFERENCE_DELAY
+// set, a runner that does not carry the preferred label pauses for the delay
+// before each attempt to claim, which gives a runner that does carry it first
+// refusal. See fetchTaskHeadStart for why that is the whole mechanism.
 func (s *Service) FetchTask(
 	ctx context.Context,
 	req *connect.Request[runnerv1.FetchTaskRequest],
@@ -166,9 +172,9 @@ func (s *Service) FetchTask(
 	runner := GetRunner(ctx)
 	requestKey := getRequestKey(ctx)
 
-	// SUBSCRIBED BEFORE THE FIRST QUERY, so a job created between the query
-	// and the subscription wakes this request instead of being missed for the
-	// length of a whole wait.
+	// SUBSCRIBED BEFORE THE FIRST QUERY, and before the head start below, so
+	// a job created between the query and the subscription wakes this request
+	// instead of being missed for the length of a whole wait.
 	var notified <-chan struct{}
 	wait := setting.Actions.FetchTaskWaitTimeout
 	if wait > 0 {
@@ -177,14 +183,24 @@ func (s *Service) FetchTask(
 		defer unsubscribe()
 	}
 
+	// THE DEADLINE IS TAKEN BEFORE THE HEAD START, not after the first query,
+	// so the head start comes out of the wait budget instead of being added
+	// to it. A held request therefore still answers within
+	// FETCH_TASK_WAIT_TIMEOUT whether this runner is preferred or not, which
+	// leaves the "wait must be shorter than the runner's fetch_timeout"
+	// contract exactly as it was.
+	deadline := time.Now().Add(wait)
+	shutdown := graceful.GetManager().IsShutdown()
+	headStart := fetchTaskHeadStart(runner)
+
+	if err := pauseFetchTask(ctx, headStart, wait, deadline, shutdown); err != nil {
+		return nil, err
+	}
+
 	res, assigned, err := s.fetchTaskOnce(ctx, runner, requestKey, req.Msg)
 	if err != nil || assigned || wait <= 0 {
 		return res, err
 	}
-
-	// Nothing to do, and this runner is willing to be kept waiting.
-	deadline := time.Now().Add(wait)
-	shutdown := graceful.GetManager().IsShutdown()
 
 	// A WOKEN REQUEST THAT FINDS NOTHING GOES BACK TO WAITING rather than
 	// answering, because the version it waits on moves for every job in its
@@ -209,6 +225,14 @@ func (s *Service) FetchTask(
 		case <-notified:
 			timer.Stop()
 
+			// THE SAME HEAD START AS THE FIRST QUERY, because this is the
+			// race the preference is actually about: one wake reaches every
+			// runner subscribed to the scope at the same moment, and the
+			// claim goes to whichever queries first.
+			if err := pauseFetchTask(ctx, headStart, wait, deadline, shutdown); err != nil {
+				return nil, err
+			}
+
 			next, assigned, err := s.fetchTaskOnce(ctx, runner, requestKey, req.Msg)
 			if err != nil {
 				return nil, err
@@ -232,6 +256,78 @@ func (s *Service) FetchTask(
 			timer.Stop()
 			return nil, connect.NewError(connect.CodeCanceled, ctx.Err())
 		}
+	}
+}
+
+// fetchTaskHeadStart is how long this runner waits before it tries to claim,
+// so that a preferred runner gets first refusal.
+//
+// Forgejo has no notion of runner priority: runs-on is an AND-match on
+// labels, which decides whether a runner MAY take a job and never which of
+// several eligible runners SHOULD. Assignment is an optimistic claim -
+// UPDATE ... WHERE task_id = 0 - so with the wait above in place, every idle
+// runner is woken by the same notification and the job goes to whichever
+// queries first. That is a race, and on an estate with one fast machine and
+// two slow ones it is lost about as often as it is won.
+//
+// Delaying the slower runners is the whole mechanism, and it works because
+// CAPACITY IS ALREADY ENFORCED BY THE RUNNER, not here: forgejo-runner only
+// calls FetchTask when capacity - inProgressTasks > 0, so a saturated runner
+// holds no request, is subscribed to nothing, and cannot be woken. A
+// preferred runner with no free slot is therefore not in the race at all,
+// and the delay elapses with nobody having claimed, which is exactly the
+// overflow this is meant to allow. No capacity bookkeeping is needed on this
+// side, and none is done.
+//
+// The cost is bounded and one-sided: a preferred runner waits zero, and an
+// overflow job starts one delay later than it otherwise would. Set the delay
+// long enough to cover the preferred runner's query - milliseconds on a
+// local database - and short enough to be noise next to a job, which is the
+// range a second sits comfortably in.
+func fetchTaskHeadStart(runner *actions_model.ActionRunner) time.Duration {
+	label := setting.Actions.FetchTaskPreferredLabel
+	delay := setting.Actions.FetchTaskPreferenceDelay
+	if label == "" || delay <= 0 {
+		return 0
+	}
+	if slices.Contains(runner.AgentLabels, label) {
+		return 0
+	}
+	return delay
+}
+
+// pauseFetchTask yields for d before a claim is attempted, without letting
+// the pause outlive the hold it is part of.
+//
+// It reports an error only for a client that has given up, which is the one
+// case the caller must not answer. A shutdown ends the pause rather than
+// failing it, so the pending query still runs and a job in hand is still
+// handed over; the caller returns to the top of its loop and finds the
+// shutdown there.
+func pauseFetchTask(ctx context.Context, d, wait time.Duration, deadline time.Time, shutdown <-chan struct{}) error {
+	// Capped by what is left of the budget, so a delay longer than the wait
+	// cannot push a held request past the deadline the runner's fetch_timeout
+	// is set against. With the wait disabled there is no budget to spend and
+	// the delay stands on its own.
+	if wait > 0 {
+		if remaining := time.Until(deadline); d > remaining {
+			d = remaining
+		}
+	}
+	if d <= 0 {
+		return nil
+	}
+
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+
+	select {
+	case <-timer.C:
+		return nil
+	case <-shutdown:
+		return nil
+	case <-ctx.Done():
+		return connect.NewError(connect.CodeCanceled, ctx.Err())
 	}
 }
 
