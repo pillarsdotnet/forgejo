@@ -249,3 +249,124 @@ func TestFetchTaskWait(t *testing.T) {
 		// unsubscribe, and this exercises the defer on the real path.
 	})
 }
+
+func TestFetchTaskHeadStart(t *testing.T) {
+	runner := &actions_model.ActionRunner{AgentLabels: []string{"docker", "homelab"}}
+	other := &actions_model.ActionRunner{AgentLabels: []string{"docker", "acermagic"}}
+
+	// Each setting on its own is inert, so a half-configured instance behaves
+	// exactly as an unconfigured one rather than delaying every runner.
+	t.Run("a delay with no label prefers nobody", func(t *testing.T) {
+		defer test.MockVariableValue(&setting.Actions.FetchTaskPreferredLabel, "")()
+		defer test.MockVariableValue(&setting.Actions.FetchTaskPreferenceDelay, time.Second)()
+		assert.Zero(t, fetchTaskHeadStart(other))
+	})
+
+	t.Run("a label with no delay prefers nobody", func(t *testing.T) {
+		defer test.MockVariableValue(&setting.Actions.FetchTaskPreferredLabel, "homelab")()
+		defer test.MockVariableValue(&setting.Actions.FetchTaskPreferenceDelay, 0)()
+		assert.Zero(t, fetchTaskHeadStart(other))
+	})
+
+	t.Run("holds back only the runners without the label", func(t *testing.T) {
+		defer test.MockVariableValue(&setting.Actions.FetchTaskPreferredLabel, "homelab")()
+		defer test.MockVariableValue(&setting.Actions.FetchTaskPreferenceDelay, time.Second)()
+
+		assert.Zero(t, fetchTaskHeadStart(runner),
+			"the preferred runner must never be delayed")
+		assert.Equal(t, time.Second, fetchTaskHeadStart(other))
+	})
+}
+
+func TestFetchTaskPreference(t *testing.T) {
+	require.NoError(t, unittest.PrepareTestDatabase())
+
+	service := &Service{}
+	runner := unittest.AssertExistsAndLoadBean(t, &actions_model.ActionRunner{ID: 12345678})
+
+	fetch := func(ctx context.Context, knownVersion int64) (*connect.Response[runnerv1.FetchTaskResponse], error) {
+		return service.FetchTask(
+			context.WithValue(ctx, runnerCtxKey{}, runner),
+			connect.NewRequest(&runnerv1.FetchTaskRequest{TasksVersion: knownVersion}),
+		)
+	}
+
+	require.NoError(t, actions_model.IncreaseTaskVersion(t.Context(), 0, 0))
+	version, err := actions_model.GetTasksVersionByScope(t.Context(), 0, 0)
+	require.NoError(t, err)
+
+	t.Run("a runner without the label yields before it claims", func(t *testing.T) {
+		// The wait is off, so the whole of the elapsed time is the head
+		// start and nothing else can account for it.
+		defer test.MockVariableValue(&setting.Actions.FetchTaskWaitTimeout, 0)()
+		defer test.MockVariableValue(&setting.Actions.FetchTaskPreferredLabel, "homelab")()
+		defer test.MockVariableValue(&setting.Actions.FetchTaskPreferenceDelay, 300*time.Millisecond)()
+		defer test.MockVariableValue(&runner.AgentLabels, []string{"docker"})()
+
+		started := time.Now()
+		res, err := fetch(t.Context(), version)
+		require.NoError(t, err)
+		assert.Equal(t, version, res.Msg.TasksVersion)
+		assert.GreaterOrEqual(t, time.Since(started), 300*time.Millisecond,
+			"an unpreferred runner should have given the preferred one its head start")
+	})
+
+	t.Run("a runner with the label claims at once", func(t *testing.T) {
+		defer test.MockVariableValue(&setting.Actions.FetchTaskWaitTimeout, 0)()
+		defer test.MockVariableValue(&setting.Actions.FetchTaskPreferredLabel, "homelab")()
+		defer test.MockVariableValue(&setting.Actions.FetchTaskPreferenceDelay, 5*time.Second)()
+		defer test.MockVariableValue(&runner.AgentLabels, []string{"docker", "homelab"})()
+
+		started := time.Now()
+		_, err := fetch(t.Context(), version)
+		require.NoError(t, err)
+		assert.Less(t, time.Since(started), time.Second,
+			"the preferred runner must not pay the delay it imposes on the others")
+	})
+
+	t.Run("the head start comes out of the wait, never past it", func(t *testing.T) {
+		// A delay far longer than the wait. The request must still answer on
+		// the wait's own deadline, because that is what the runner's
+		// fetch_timeout is set against.
+		const wait = 400 * time.Millisecond
+		defer test.MockVariableValue(&setting.Actions.FetchTaskWaitTimeout, wait)()
+		defer test.MockVariableValue(&setting.Actions.FetchTaskPreferredLabel, "homelab")()
+		defer test.MockVariableValue(&setting.Actions.FetchTaskPreferenceDelay, 30*time.Second)()
+		defer test.MockVariableValue(&runner.AgentLabels, []string{"docker"})()
+
+		started := time.Now()
+		_, err := fetch(t.Context(), version)
+		require.NoError(t, err)
+		elapsed := time.Since(started)
+		assert.GreaterOrEqual(t, elapsed, wait)
+		assert.Less(t, elapsed, 10*time.Second,
+			"the delay must be capped by the wait budget, not added to it")
+	})
+
+	t.Run("gives up when the client does mid-yield", func(t *testing.T) {
+		defer test.MockVariableValue(&setting.Actions.FetchTaskWaitTimeout, 0)()
+		defer test.MockVariableValue(&setting.Actions.FetchTaskPreferredLabel, "homelab")()
+		defer test.MockVariableValue(&setting.Actions.FetchTaskPreferenceDelay, time.Minute)()
+		defer test.MockVariableValue(&runner.AgentLabels, []string{"docker"})()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		errs := make(chan error, 1)
+		started := time.Now()
+		go func() {
+			_, err := fetch(ctx, version)
+			errs <- err
+		}()
+
+		time.Sleep(200 * time.Millisecond)
+		cancel()
+
+		select {
+		case err := <-errs:
+			require.Error(t, err)
+			assert.Equal(t, connect.CodeCanceled, connect.CodeOf(err))
+			assert.Less(t, time.Since(started), 30*time.Second)
+		case <-time.After(30 * time.Second):
+			require.FailNow(t, "a cancelled request was still yielding")
+		}
+	})
+}
