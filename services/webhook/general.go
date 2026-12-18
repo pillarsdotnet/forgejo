@@ -460,7 +460,7 @@ func ToHook(repoLink string, w *webhook_model.Webhook) (*api.Hook, error) {
 		Type:                w.Type,
 		BranchFilter:        w.BranchFilter,
 		URL:                 w.URL,
-		Config:              config,
+		Config:              config, //nolint:staticcheck // SA1019: deprecated in favour of Metadata, filled in below. Both stay in the API response until the field is dropped.
 		Events:              w.EventsArray(),
 		AuthorizationHeader: authorizationHeader,
 		ContentType:         w.ContentType.Name(),
