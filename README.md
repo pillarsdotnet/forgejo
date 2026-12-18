@@ -1,3 +1,42 @@
+> [!IMPORTANT]
+> **This is a fork, not Forgejo.** Upstream is
+> [codeberg.org/forgejo/forgejo](https://codeberg.org/forgejo/forgejo); report bugs
+> and ask questions there, not here, unless they are about the three commits below.
+>
+> It carries three changes on top of an upstream release, for one instance,
+> `forgejo.bobbalisa.org`:
+>
+> - **`ssh-mldsa44-ed25519` public keys are accepted.** That is the hybrid ML-DSA-44
+>   and Ed25519 composite algorithm OpenSSH 10.6 generates. A release Forgejo rejects
+>   such a key in a type switch that runs before `MinimumKeySizes` is read, so no
+>   `app.ini` setting can admit one. Needs a `golang.org/x/crypto` that implements the
+>   algorithm, which no released version does yet, so **this commit does not compile
+>   against released dependencies.**
+> - **`FetchTask` is held open until a job exists** (`FETCH_TASK_WAIT_TIMEOUT`),
+>   instead of answering "nothing to do" at once. Nothing pushes a job to a runner, so
+>   without this the runner's `fetch_interval` is the whole latency of starting a job
+>   and the whole cost of an idle one.
+> - **One runner can be given first refusal on a job**
+>   (`FETCH_TASK_PREFERRED_LABEL`, `FETCH_TASK_PREFERENCE_DELAY`), so a fast machine
+>   takes what it has capacity for and smaller ones take the overflow.
+>
+> All three default to off and change nothing until configured.
+>
+> **These changes will not be offered upstream, and should not be.** They are
+> partially authored by a large language model, which their `Co-Authored-By` trailers
+> record. Forgejo's own `CONTRIBUTING.md` states that the project "does not accept any
+> works (code, documentation, ...) that are partially or fully authored by coding
+> agents or similar software based on large language models (LLM), diffusion models,
+> or similar technology (often called 'AI')". That is the project's call to make, and
+> this fork exists to be rebased onto each release rather than to stage pull requests.
+>
+> Forgejo is GPLv3 and its terms are unchanged here: forking, modifying and running it
+> is what the licence provides for. The canonical copy of this fork lives on
+> `forgejo.bobbalisa.org`; anything on GitHub is a mirror. The Debian packaging that
+> builds it is a separate repository, `forgejo-debian`.
+>
+> Everything below this box is upstream's own README.
+
 <div align="center">
     <img src="./assets/logo.svg" alt="" width="192" align="center" />
     <h1 align="center">Welcome to Forgejo</h1>
