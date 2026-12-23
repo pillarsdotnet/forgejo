@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"forgejo.org/modules/test"
 
@@ -241,4 +242,91 @@ func Test_getIDTokenSettingsForActions(t *testing.T) {
 	require.NoError(t, err)
 	err = loadActionsFrom(cfg)
 	require.ErrorContains(t, err, "[actions] Unexpected algorithm: ID_TOKEN_KEYS_ACCEPTED = HS384, needs to be one of [RS256 RS384 RS512 ES256 ES384 ES512 EdDSA]")
+}
+
+// Test_getAllJobsSettingsForActions covers the two settings behind
+// /admin/actions/runners/all. The cases that matter are the ones where zero
+// means different things: ALL_JOBS_RECENT = 0 is a legitimate request for the
+// active jobs alone and must survive, while ALL_JOBS_LIMIT = 0 would render
+// nothing at all and falls back instead.
+func Test_getAllJobsSettingsForActions(t *testing.T) {
+	oldActions := Actions
+	defer func() {
+		Actions = oldActions
+	}()
+
+	tests := []struct {
+		name       string
+		iniStr     string
+		wantRecent time.Duration
+		wantLimit  int
+	}{
+		{
+			name: "defaults match the static page they replaced",
+			iniStr: `
+[actions]
+`,
+			wantRecent: 30 * time.Minute,
+			wantLimit:  200,
+		},
+		{
+			name: "both set",
+			iniStr: `
+[actions]
+ALL_JOBS_RECENT = 2h
+ALL_JOBS_LIMIT = 50
+`,
+			wantRecent: 2 * time.Hour,
+			wantLimit:  50,
+		},
+		{
+			name: "a zero recent window is kept, meaning active jobs only",
+			iniStr: `
+[actions]
+ALL_JOBS_RECENT = 0
+`,
+			wantRecent: 0,
+			wantLimit:  200,
+		},
+		{
+			name: "a zero limit falls back, because it would render nothing",
+			iniStr: `
+[actions]
+ALL_JOBS_LIMIT = 0
+`,
+			wantRecent: 30 * time.Minute,
+			wantLimit:  200,
+		},
+		{
+			name: "a negative limit falls back too",
+			iniStr: `
+[actions]
+ALL_JOBS_LIMIT = -1
+`,
+			wantRecent: 30 * time.Minute,
+			wantLimit:  200,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			Actions = oldActions
+			cfg, err := NewConfigProviderFromData(tt.iniStr)
+			require.NoError(t, err)
+			require.NoError(t, loadActionsFrom(cfg))
+
+			assert.Equal(t, tt.wantRecent, Actions.AllJobsRecent)
+			assert.Equal(t, tt.wantLimit, Actions.AllJobsLimit)
+		})
+	}
+
+	t.Run("a value that is not a duration is an error, not a silent zero", func(t *testing.T) {
+		Actions = oldActions
+		cfg, err := NewConfigProviderFromData(`
+[actions]
+ALL_JOBS_RECENT = half an hour
+`)
+		require.NoError(t, err)
+		require.ErrorContains(t, loadActionsFrom(cfg), "ALL_JOBS_RECENT")
+	})
 }

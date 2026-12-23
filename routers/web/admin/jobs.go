@@ -12,20 +12,20 @@ import (
 	"forgejo.org/models/db"
 	"forgejo.org/modules/base"
 	"forgejo.org/modules/log"
+	"forgejo.org/modules/setting"
 	"forgejo.org/modules/timeutil"
 	"forgejo.org/services/context"
 )
 
 const tplAdminJobsAll base.TplName = "admin/runners/jobs_all"
 
-const (
-	// How long a finished job keeps its row, so the page answers "did it just
-	// fail?" and not only "is it running now?".
-	jobsAllRecent = 30 * time.Minute
-	// A ceiling on the rows rendered, so a burst of history cannot turn this
-	// into the slowest page on the instance.
-	jobsAllLimit = 200
-)
+// How long a finished job keeps its row, and the ceiling on rows rendered,
+// both from [actions] in app.ini: ALL_JOBS_RECENT and ALL_JOBS_LIMIT. They
+// were constants here until 2026-12-23. The ansible-managed static page this
+// replaced took both as settings -- forgejo_jobs_page_recent_seconds and
+// forgejo_jobs_page_limit -- and an instance with many runners wants a
+// different answer from one with two, so making them settings keeps what the
+// move would otherwise have taken away. The defaults are those same values.
 
 // JobsAllRow is one line of the instance-wide job view. The handler resolves
 // everything the template needs, rather than leaving the template to walk
@@ -61,7 +61,7 @@ type JobsAllRow struct {
 // stopped after a cutoff, so the merge needs no de-duplication and each query
 // stays a plain AND of its conditions. See FindRunJobOptions.StoppedSince.
 func JobsAll(ctx *context.Context) {
-	cutoff := timeutil.TimeStamp(time.Now().Add(-jobsAllRecent).Unix())
+	cutoff := timeutil.TimeStamp(time.Now().Add(-setting.Actions.AllJobsRecent).Unix())
 
 	active, err := db.Find[actions_model.ActionRunJob](ctx, actions_model.FindRunJobOptions{
 		ListOptions: db.ListOptions{ListAll: true},
@@ -100,8 +100,8 @@ func JobsAll(ctx *context.Context) {
 		return active[i].ID > active[j].ID
 	})
 	jobs := actions_model.ActionJobList(append(active, recent...))
-	if len(jobs) > jobsAllLimit {
-		jobs = jobs[:jobsAllLimit]
+	if len(jobs) > setting.Actions.AllJobsLimit {
+		jobs = jobs[:setting.Actions.AllJobsLimit]
 	}
 
 	// withRepo, so the template can name the repository without a query per
@@ -162,6 +162,6 @@ func JobsAll(ctx *context.Context) {
 	ctx.Data["Title"] = ctx.Locale.TrString("admin.actions.jobs_all")
 	ctx.Data["PageIsAdminRunners"] = true
 	ctx.Data["Rows"] = rows
-	ctx.Data["RecentMinutes"] = int(jobsAllRecent.Minutes())
+	ctx.Data["RecentMinutes"] = int(setting.Actions.AllJobsRecent.Minutes())
 	ctx.HTML(http.StatusOK, tplAdminJobsAll)
 }

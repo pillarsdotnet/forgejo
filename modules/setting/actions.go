@@ -30,6 +30,8 @@ var (
 		LimitDispatchInputs          int64             `ini:"LIMIT_DISPATCH_INPUTS"`
 		ConcurrencyGroupQueueEnabled bool              `ini:"CONCURRENCY_GROUP_QUEUE_ENABLED"`
 		IDTokenExpirationTime        int64             `ini:"ID_TOKEN_EXPIRATION_TIME"`
+		AllJobsRecent                time.Duration     `ini:"ALL_JOBS_RECENT"`
+		AllJobsLimit                 int               `ini:"ALL_JOBS_LIMIT"`
 
 		IDTokenKeyCfg *jwtx.KeyCfg
 	}{
@@ -51,6 +53,12 @@ var (
 		LimitDispatchInputs:          100,
 		ConcurrencyGroupQueueEnabled: true,
 		IDTokenExpirationTime:        3600,
+		// The instance-wide job view at /admin/actions/runners/all. These
+		// are the values the ansible-managed static page this replaced was
+		// configured with, so an instance that says nothing keeps the
+		// behaviour it already had.
+		AllJobsRecent: 30 * time.Minute,
+		AllJobsLimit:  200,
 	}
 )
 
@@ -130,6 +138,23 @@ func loadActionsFrom(rootCfg ConfigProvider) error {
 	Actions.AbandonedJobTimeout, err = sec.Key("ABANDONED_JOB_TIMEOUT").MustDuration(24 * time.Hour)
 	if err != nil {
 		return fmt.Errorf("failed to parse duration for [actions].ABANDONED_JOB_TIMEOUT: %w", err)
+	}
+
+	// MustDuration rather than the struct default alone, so a value that is
+	// not a duration is an error at startup instead of a silent zero. Zero
+	// itself is meaningful here and is NOT replaced: it means "show nothing
+	// that has finished", which is a legitimate way to ask for the active
+	// jobs only.
+	Actions.AllJobsRecent, err = sec.Key("ALL_JOBS_RECENT").MustDuration(30 * time.Minute)
+	if err != nil {
+		return fmt.Errorf("failed to parse duration for [actions].ALL_JOBS_RECENT: %w", err)
+	}
+
+	// A ceiling, so this cannot be the slowest page on the instance. Zero or
+	// negative would render nothing at all, which is never what anyone meant
+	// by it, so it falls back the way the retention settings above do.
+	if Actions.AllJobsLimit <= 0 {
+		Actions.AllJobsLimit = 200
 	}
 
 	if !Actions.LogCompression.IsValid() {
