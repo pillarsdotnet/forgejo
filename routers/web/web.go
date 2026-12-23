@@ -618,8 +618,19 @@ func registerRoutes(m *web.Route) {
 		})
 	}
 
-	addSettingsRunnersRoutes := func() {
+	// extra registers routes INSIDE the /runners group, which is how the admin
+	// mount adds /runners/all without a second mount at the same path: chi
+	// panics on a pattern that conflicts with an existing one, and a sibling
+	// m.Get("/runners/all") beside this m.Group("/runners") is exactly that.
+	// Declared here rather than in the group so the literal is registered
+	// before the {runnerid} parameter, which also makes the precedence plain
+	// to a reader -- chi prefers a static segment over a parameter whatever
+	// the order, but nothing in the file would say so.
+	addSettingsRunnersRoutes := func(extra ...func()) {
 		m.Group("/runners", func() {
+			for _, register := range extra {
+				register()
+			}
 			m.Get("", shared_actions.RunnersList)
 			m.Combo("/new").
 				Get(shared_actions.RunnerCreate).
@@ -996,7 +1007,13 @@ func registerRoutes(m *web.Route) {
 
 		m.Group("/actions", func() {
 			m.Get("", admin.RedirectToDefaultSetting)
-			addSettingsRunnersRoutes()
+			// An instance-wide view of what every runner is doing, which the
+			// per-runner pages below cannot answer between them without being
+			// opened one at a time. Admin only, and admin-gated by the group
+			// it sits in rather than by anything of its own.
+			addSettingsRunnersRoutes(func() {
+				m.Get("/all", admin.JobsAll)
+			})
 			addSettingsVariablesRoutes()
 		})
 

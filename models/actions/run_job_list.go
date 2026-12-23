@@ -64,6 +64,12 @@ type FindRunJobOptions struct {
 	Statuses         []Status
 	UpdatedBefore    timeutil.TimeStamp
 	RunNeedsApproval optional.Option[bool]
+	// StoppedSince selects jobs that finished after the given time. It is
+	// ANDed like every other field here, which is deliberate: a caller that
+	// wants "still active OR recently finished" asks twice and merges, rather
+	// than this struct growing a field whose meaning depends on another one.
+	// The two sets are disjoint, because an active job has Stopped == 0.
+	StoppedSince timeutil.TimeStamp
 }
 
 func (opts FindRunJobOptions) ToConds() builder.Cond {
@@ -85,6 +91,9 @@ func (opts FindRunJobOptions) ToConds() builder.Cond {
 	}
 	if opts.UpdatedBefore > 0 {
 		cond = cond.And(builder.Lt{"updated": opts.UpdatedBefore})
+	}
+	if opts.StoppedSince > 0 {
+		cond = cond.And(builder.Gt{"stopped": opts.StoppedSince})
 	}
 	if has, value := opts.RunNeedsApproval.Get(); has {
 		cond = cond.And(builder.Exists(builder.Select("id").From("action_run", "outer_run").

@@ -1225,5 +1225,16 @@
 	"sync_fork.sync.button": "Sync",
 	"modal.close": "Close",
 	"project.missing_issues_in_list": "Could not find all issues in list. Check if they were deleted.",
+	"admin.actions.jobs_all": "All runners",
+	"admin.actions.jobs_all.description": "Every action job on this instance that is still waiting, running or blocked, together with those that finished in the last %d minutes.",
+	"admin.actions.jobs_all.status": "Status",
+	"admin.actions.jobs_all.repository": "Repository",
+	"admin.actions.jobs_all.workflow": "Workflow",
+	"admin.actions.jobs_all.job": "Job",
+	"admin.actions.jobs_all.runner": "Runner",
+	"admin.actions.jobs_all.task": "Task",
+	"admin.actions.jobs_all.duration": "Duration",
+	"admin.actions.jobs_all.started": "Started",
+	"admin.actions.jobs_all.none": "No job is active, and none has finished recently.",
 	"meta.last_line": "Thank you for translating Forgejo! This line isn't seen by the users but it serves other purposes in the translation management. You can place a fun fact in the translation instead of translating it."
 }
