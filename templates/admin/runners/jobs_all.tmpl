@@ -1,0 +1,66 @@
+{{template "admin/layout_head" (dict "ctxData" . "pageClass" "admin runners")}}
+<div class="admin-setting-content">
+	<div class="runner-container">
+		<h4 class="ui top attached header">
+			{{ctx.Locale.Tr "admin.actions.jobs_all"}}
+		</h4>
+		<div class="ui attached segment">
+			<p>{{ctx.Locale.Tr "admin.actions.jobs_all.description" .RecentMinutes}}</p>
+			<table class="ui very basic striped table unstackable">
+				<thead>
+					<tr>
+						<th>{{ctx.Locale.Tr "admin.actions.jobs_all.status"}}</th>
+						<th>{{ctx.Locale.Tr "admin.actions.jobs_all.repository"}}</th>
+						<th>{{ctx.Locale.Tr "admin.actions.jobs_all.workflow"}}</th>
+						<th>{{ctx.Locale.Tr "admin.actions.jobs_all.job"}}</th>
+						<th>{{ctx.Locale.Tr "admin.actions.jobs_all.runner"}}</th>
+						<th>{{ctx.Locale.Tr "admin.actions.jobs_all.task"}}</th>
+						<th>{{ctx.Locale.Tr "admin.actions.jobs_all.duration"}}</th>
+						<th>{{ctx.Locale.Tr "admin.actions.jobs_all.started"}}</th>
+					</tr>
+				</thead>
+				<tbody>
+					{{range .Rows}}
+					<tr>
+						<td><span class="ui label task-status-{{.Job.Status.String}}">{{.Job.Status.LocaleString ctx.Locale}}</span></td>
+						<td>
+							{{if and .Job.Run .Job.Run.Repo}}
+								<a href="{{.Job.Run.Repo.Link}}">{{.Job.Run.Repo.FullName}}</a>
+							{{else}}&mdash;{{end}}
+						</td>
+						<td>
+							{{if and .Job.Run .Job.Run.Repo}}
+								<a href="{{.Job.Run.Repo.Link}}/actions?workflow={{.Job.Run.WorkflowID}}">{{.Job.Run.WorkflowID}}</a>
+							{{else if .Job.Run}}{{.Job.Run.WorkflowID}}
+							{{else}}&mdash;{{end}}
+						</td>
+						<td>
+							{{if .JobLink}}
+								<a href="{{.JobLink}}">{{.Job.Name}}</a>
+							{{else}}{{.Job.Name}}{{end}}
+						</td>
+						<td>
+							{{if .RunnerName}}
+								<a href="{{AppSubUrl}}/admin/actions/runners/{{.RunnerID}}">{{.RunnerName}}</a>
+							{{else}}&mdash;{{end}}
+						</td>
+						<td>{{if .TaskID}}{{.TaskID}}{{else}}&mdash;{{end}}</td>
+						<td>{{if .Job.Started}}{{.Job.Duration}}{{else}}&mdash;{{end}}</td>
+						<td>
+							{{if .Job.Started}}
+								{{DateUtils.TimeSince .Job.Started}}
+							{{else}}&mdash;{{end}}
+						</td>
+					</tr>
+					{{end}}
+					{{if not .Rows}}
+					<tr>
+						<td colspan="8">{{ctx.Locale.Tr "admin.actions.jobs_all.none"}}</td>
+					</tr>
+					{{end}}
+				</tbody>
+			</table>
+		</div>
+	</div>
+</div>
+{{template "admin/layout_footer" .}}
