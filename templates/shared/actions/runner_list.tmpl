@@ -28,6 +28,17 @@
 					</div>
 				</div>
 			</div>
+			{{if .PageIsAdmin}}
+				{{/* Admin only, because the page it opens is: /admin/actions/runners/all
+				     sits behind the admin check like everything else in that group,
+				     so offering it from the org or repository copy of this template
+				     would be a link that sends somebody to the login page.
+				     .PageIsAdmin is the same discriminator routers/web/shared/actions/runners.go
+				     already uses to pick the admin templates. */}}
+				<a class="ui tiny button" href="{{AppSubUrl}}/admin/actions/runners/all" tabindex="0">
+					{{ctx.Locale.Tr "admin.actions.jobs_all"}}
+				</a>
+			{{end}}
 			<a class="ui primary tiny button" href="{{$.Link}}/new" tabindex="0">
 				{{ctx.Locale.Tr "actions.runners.new"}}
 			</a>

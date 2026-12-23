@@ -3,6 +3,14 @@
 	<div class="runner-container">
 		<h4 class="ui top attached header">
 			{{ctx.Locale.Tr "admin.actions.jobs_all"}}
+			{{/* The way back. Both pages live under the same sidebar entry, so
+			     without this the only route out of here is the browser's own
+			     button - the runner names in the table go deeper, not back. */}}
+			<div class="ui right">
+				<a class="ui tiny button" href="{{AppSubUrl}}/admin/actions/runners" tabindex="0">
+					{{ctx.Locale.Tr "actions.runners.runner_manage_panel"}}
+				</a>
+			</div>
 		</h4>
 		<div class="ui attached segment">
 			<p>{{ctx.Locale.Tr "admin.actions.jobs_all.description" .RecentMinutes}}</p>
