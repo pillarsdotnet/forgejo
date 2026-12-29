@@ -26,7 +26,16 @@ import (
 )
 
 // MemoryRoutePath is where a runner posts what a finished job used.
-const MemoryRoutePath = "/api/actions/runner-memory"
+//
+// RELATIVE TO THE GROUP, which is already mounted at /api/actions, so the
+// full URL a runner posts to is /api/actions/runner-memory. Spelling the
+// prefix again here registered the handler at
+// /api/actions/api/actions/runner-memory, and the symptom was not a startup
+// error but a plain 404 at the sensible URL while the forge was otherwise
+// healthy -- the collector logged "HTTP Error 404: Not Found" once per
+// finished job and every measurement was silently dropped. The doubled path
+// answered 401, which is how it was found.
+const MemoryRoutePath = "/runner-memory"
 
 // maxMemoryBody bounds the request, which carries two numbers.
 const maxMemoryBody = 1 << 12
