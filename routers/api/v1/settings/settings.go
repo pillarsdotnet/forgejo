@@ -84,3 +84,20 @@ func GetGeneralAttachmentSettings(ctx *context.APIContext) {
 		MaxSize:      setting.Attachment.MaxSize,
 	})
 }
+
+// GetGeneralActionsSettings returns instance's global settings for Actions
+func GetGeneralActionsSettings(ctx *context.APIContext) {
+	// swagger:operation GET /settings/actions settings getGeneralActionsSettings
+	// ---
+	// summary: Get instance's global settings for Actions job admission
+	// produces:
+	// - application/json
+	// responses:
+	//   "200":
+	//     "$ref": "#/responses/GeneralActionsSettings"
+	cfg := setting.Config()
+	ctx.JSON(http.StatusOK, api.GeneralActionsSettings{
+		MaxLoadPerCore:   cfg.Actions.MaxLoadPerCore.Value(ctx),
+		DefaultJobMemory: cfg.Actions.DefaultJobMemory.Value(ctx),
+	})
+}

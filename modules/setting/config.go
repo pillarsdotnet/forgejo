@@ -52,7 +52,24 @@ type RepositoryStruct struct {
 	OpenWithEditorApps *config.Value[OpenWithEditorAppsType]
 }
 
+// ActionsStruct holds the admission policy runners ask this instance for.
+//
+// IT LIVES HERE RATHER THAN IN EACH RUNNER'S CONFIG because it is fleet
+// policy, not a fact about one host. How loaded a machine may get before
+// it stops taking work, and how much memory to assume a job wants when it
+// does not say, are the same answers everywhere; a host's own physical
+// reserve is not, and stays in the runner's file.
+//
+// Dynamic so it can be tuned without restarting anything. The whole point
+// is to find the right numbers by watching, and a setting that costs a
+// restart does not get tried.
+type ActionsStruct struct {
+	MaxLoadPerCore   *config.Value[float64]
+	DefaultJobMemory *config.Value[int64]
+}
+
 type ConfigStruct struct {
+	Actions    *ActionsStruct
 	Picture    *PictureStruct
 	Repository *RepositoryStruct
 }
@@ -65,6 +82,12 @@ var (
 func initDefaultConfig() {
 	config.SetCfgSecKeyGetter(&cfgSecKeyGetter{})
 	defaultConfig = &ConfigStruct{
+		Actions: &ActionsStruct{
+			MaxLoadPerCore: config.ValueJSON[float64]("actions.max_load_per_core").
+				WithFileConfig(config.CfgSecKey{Sec: "actions", Key: "MAX_LOAD_PER_CORE"}),
+			DefaultJobMemory: config.ValueJSON[int64]("actions.default_job_memory").
+				WithFileConfig(config.CfgSecKey{Sec: "actions", Key: "DEFAULT_JOB_MEMORY"}),
+		},
 		Picture: &PictureStruct{
 			DisableGravatar:       config.ValueJSON[bool]("picture.disable_gravatar").WithFileConfig(config.CfgSecKey{Sec: "picture", Key: "DISABLE_GRAVATAR"}),
 			EnableFederatedAvatar: config.ValueJSON[bool]("picture.enable_federated_avatar").WithFileConfig(config.CfgSecKey{Sec: "picture", Key: "ENABLE_FEDERATED_AVATAR"}),

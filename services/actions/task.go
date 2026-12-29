@@ -463,8 +463,13 @@ func CreateTaskForRunner(ctx context.Context, runner *actions_model.ActionRunner
 	// TODO: a more efficient way to filter labels
 	var job *actions_model.ActionRunJob
 	log.Trace("runner labels: %v", runner.AgentLabels)
+	workflowIDs := actions_model.WorkflowIDsForJobs(ctx, jobs)
 	for _, j := range jobs {
-		if j.IsRequestedByRunner(handle) && j.ItRunsOn(runner.AgentLabels) {
+		// ItRunsOnLearned, not ItRunsOn: a job with a measured appetite
+		// also has to find a runner advertising room for it. A job with
+		// no profile, or one whose workflow names its own size, matches
+		// exactly as it always did.
+		if j.IsRequestedByRunner(handle) && j.ItRunsOnLearned(ctx, workflowIDs[j.RunID], runner.AgentLabels) {
 			job = j
 			break
 		}

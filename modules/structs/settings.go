@@ -36,3 +36,21 @@ type GeneralAttachmentSettings struct {
 	MaxSize      int64  `json:"max_size"`
 	MaxFiles     int    `json:"max_files"`
 }
+
+// GeneralActionsSettings contains the admission policy a runner asks this
+// instance for.
+//
+// A RUNNER READS THIS, SO IT IS UNAUTHENTICATED like the rest of this
+// group. Nothing here is a secret: two numbers saying how loaded a host
+// may get and how much memory to assume a silent job wants. A runner that
+// cannot reach it keeps the values from its own configuration, so the
+// endpoint being unavailable degrades to the previous behaviour rather
+// than to no admission control.
+type GeneralActionsSettings struct {
+	// MaxLoadPerCore is the one-minute load average per core above which a
+	// runner stops taking work. 0 disables the check.
+	MaxLoadPerCore float64 `json:"max_load_per_core"`
+	// DefaultJobMemory is the bytes a job that declares no appetite is
+	// assumed to want. 0 disables the check.
+	DefaultJobMemory int64 `json:"default_job_memory"`
+}

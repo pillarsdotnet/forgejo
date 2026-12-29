@@ -6,6 +6,8 @@
 package admin
 
 import (
+	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -231,7 +233,29 @@ func ChangeConfig(ctx *context.Context) {
 		}
 		return string(b), nil
 	}
+	// A NON-NEGATIVE NUMBER, AND NOTHING ELSE. These two reach a runner's
+	// admission gate, where a negative or unparseable value would either
+	// refuse every job or admit every job. Rejecting here is the only
+	// place a person finds out they typed it wrong.
+	marshalNonNegativeFloat := func(v string) (string, error) {
+		f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		if err != nil || f < 0 || math.IsInf(f, 0) || math.IsNaN(f) {
+			return "", fmt.Errorf("not a non-negative number: %q", v)
+		}
+		b, err := json.Marshal(f)
+		return string(b), err
+	}
+	marshalNonNegativeInt := func(v string) (string, error) {
+		i, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if err != nil || i < 0 {
+			return "", fmt.Errorf("not a non-negative whole number: %q", v)
+		}
+		b, err := json.Marshal(i)
+		return string(b), err
+	}
 	marshallers := map[string]func(string) (string, error){
+		cfg.Actions.MaxLoadPerCore.DynKey():        marshalNonNegativeFloat,
+		cfg.Actions.DefaultJobMemory.DynKey():      marshalNonNegativeInt,
 		cfg.Picture.DisableGravatar.DynKey():       marshalBool,
 		cfg.Picture.EnableFederatedAvatar.DynKey(): marshalBool,
 		cfg.Repository.OpenWithEditorApps.DynKey(): marshalOpenWithApps,

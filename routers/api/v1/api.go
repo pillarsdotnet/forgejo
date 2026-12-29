@@ -627,6 +627,7 @@ func Routes() *web.Route {
 				m.Get("/api", settings.GetGeneralAPISettings)
 				m.Get("/attachment", settings.GetGeneralAttachmentSettings)
 				m.Get("/repository", settings.GetGeneralRepoSettings)
+				m.Get("/actions", settings.GetGeneralActionsSettings)
 			})
 
 			m.Get("/actions/run", misc.GetActionsRun)

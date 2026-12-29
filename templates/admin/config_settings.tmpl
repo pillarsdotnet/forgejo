@@ -1,5 +1,29 @@
 {{template "admin/layout_head" (dict "ctxData" . "pageClass" "admin config")}}
 <h4 class="ui top attached header">
+	{{ctx.Locale.Tr "admin.config.actions_admission"}}
+</h4>
+<div class="ui attached segment">
+	<p>{{ctx.Locale.Tr "admin.config.actions_admission_help"}}</p>
+	<form class="ui form form-fetch-action" method="post" action="{{AppSubUrl}}/admin/config?key={{.SystemConfig.Actions.MaxLoadPerCore.DynKey}}">
+		<div class="field">
+			<label>{{ctx.Locale.Tr "admin.config.actions_max_load_per_core"}}</label>
+			<input name="value" type="text" inputmode="decimal" value="{{.SystemConfig.Actions.MaxLoadPerCore.Value ctx}}">
+			<p class="help">{{ctx.Locale.Tr "admin.config.actions_max_load_per_core_help"}}</p>
+		</div>
+		<button class="ui primary button">{{ctx.Locale.Tr "save"}}</button>
+	</form>
+	<div class="divider"></div>
+	<form class="ui form form-fetch-action" method="post" action="{{AppSubUrl}}/admin/config?key={{.SystemConfig.Actions.DefaultJobMemory.DynKey}}">
+		<div class="field">
+			<label>{{ctx.Locale.Tr "admin.config.actions_default_job_memory"}}</label>
+			<input name="value" type="text" inputmode="numeric" value="{{.SystemConfig.Actions.DefaultJobMemory.Value ctx}}">
+			<p class="help">{{ctx.Locale.Tr "admin.config.actions_default_job_memory_help"}}</p>
+		</div>
+		<button class="ui primary button">{{ctx.Locale.Tr "save"}}</button>
+	</form>
+</div>
+
+<h4 class="ui top attached header">
 	{{ctx.Locale.Tr "admin.config.picture_config"}}
 </h4>
 <div class="ui attached table segment">
