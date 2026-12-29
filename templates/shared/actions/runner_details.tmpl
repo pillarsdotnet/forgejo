@@ -43,6 +43,21 @@
 					{{end}}
 				</dd>
 			</div>
+			{{if .Admission.Gated}}
+			<div class="item">
+				<dt>{{ctx.Locale.Tr "actions.runners.admission"}}</dt>
+				<dd>
+					<div>{{ctx.Locale.Tr "actions.runners.admission_ceiling" .Admission.CeilingGiB}}</div>
+					<div class="tw-mt-1">
+						{{if .Admission.AcceptsUntagged}}
+							{{ctx.Locale.Tr "actions.runners.admission_untagged_yes"}}
+						{{else}}
+							{{ctx.Locale.Tr "actions.runners.admission_untagged_no"}}
+						{{end}}
+					</div>
+				</dd>
+			</div>
+			{{end}}
 			<div class="item">
 				<dt>{{ctx.Locale.Tr "actions.runners.last_online"}}</dt>
 				<dd>

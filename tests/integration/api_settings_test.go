@@ -62,3 +62,19 @@ func TestAPIExposedSettings(t *testing.T) {
 		MaxSize:      setting.Attachment.MaxSize,
 	}, attachment)
 }
+
+func TestAPIExposeActionsSettings(t *testing.T) {
+	defer tests.PrepareTestEnv(t)()
+
+	req := NewRequest(t, "GET", "/api/v1/settings/actions")
+	resp := MakeRequest(t, req, http.StatusOK)
+
+	var settings api.GeneralActionsSettings
+	DecodeJSON(t, resp, &settings)
+
+	// Unset means zero, and zero means the check is off. A runner reading
+	// this from a forge whose admin has set nothing must behave exactly
+	// as it did before the endpoint existed.
+	assert.Equal(t, float64(0), settings.MaxLoadPerCore)
+	assert.Equal(t, int64(0), settings.DefaultJobMemory)
+}

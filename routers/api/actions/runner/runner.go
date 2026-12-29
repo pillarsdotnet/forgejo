@@ -239,6 +239,24 @@ func (s *Service) FetchTask(
 				return nil, err
 			}
 
+			// RE-READ THE RUNNER BEFORE EACH QUERY, because a held request
+			// outlives the state it was authenticated with. A runner that
+			// decides what it can take from the host's free memory
+			// re-declares its labels as that changes, and the row this
+			// request is holding was read when the hold began - up to
+			// FETCH_TASK_WAIT_TIMEOUT ago, 25s on the instance this was
+			// written for. Matching against it hands a runner a job sized
+			// for the memory it had, not the memory it has.
+			//
+			// A failure here is not fatal: keep the runner already held
+			// and let the query proceed, since a stale match is better
+			// than dropping a hold that a job may be waiting on.
+			if fresh, freshErr := actions_model.GetRunnerByUUID(ctx, runner.UUID); freshErr != nil {
+				log.Warn("fetchtask: re-reading runner %s: %v", runner.UUID, freshErr)
+			} else {
+				runner = fresh
+			}
+
 			next, assigned, err := s.fetchTaskOnce(ctx, runner, requestKey, req.Msg)
 			if err != nil {
 				return nil, err

@@ -228,6 +228,10 @@ func RunnerDetails(ctx *context.Context) {
 		return
 	}
 
+	// What the runner's own labels say about the room it has right now.
+	// Read rather than reported, so it costs nothing in the protocol.
+	ctx.Data["Admission"] = ReadAdmissionState(runner.AgentLabels)
+
 	opts := actions_model.FindTaskOptions{
 		ListOptions: db.ListOptions{
 			Page:     page,
