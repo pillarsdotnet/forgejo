@@ -38,6 +38,10 @@ jobs:
       UPSTREAM_URL: "https://codeberg.org/forgejo/forgejo.git"
       UPSTREAM_BRANCH: "v17.0/forgejo"
       FORGEJO_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # DELIBERATELY EMPTY. Nothing here builds this fork: every workflow
+      # under .forgejo is upstream's own, and dispatching their testing
+      # suite over a 8,290-file monorepo is a decision, not a default.
+      BUILD_WORKFLOW: ""
     steps:
       - name: Clone this repository
         run: |
@@ -89,3 +93,45 @@ jobs:
           git push --atomic \
             --force-with-lease="main:$(cat ../main.base)" \
             origin "main:refs/heads/main"
+
+      - name: Rebuild the new tip
+        # A REBASE REBUILDS NOTHING BY ITSELF. Forgejo does not fire
+        # workflows for a push made with the Actions token, so the force
+        # push above triggers no build at all. Measured on 2026-12-29:
+        # dropbear's rebase moved main onto new upstream code and the
+        # registry went on describing the old tip until this workflow was
+        # dispatched by hand, at which point it built and published.
+        #
+        # A failed dispatch FAILS THE JOB on purpose. The branches are
+        # already pushed and correct by this point, so the only thing wrong
+        # is the missing rebuild -- and that is exactly the silent gap this
+        # step exists to close, so it is worth a red run rather than a note
+        # nobody reads.
+        working-directory: src
+        run: |
+          set -eu
+          if [ -f ../skip ]
+          then
+            echo "nothing moved, so there is nothing to rebuild."
+            exit 0
+          fi
+          if [ -z "${BUILD_WORKFLOW:-}" ]
+          then
+            echo "no build workflow is configured for this repository."
+            exit 0
+          fi
+          code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
+            -H "Authorization: token ${FORGEJO_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d '{"ref":"main"}' \
+            "${GITHUB_SERVER_URL}/api/v1/repos/${GITHUB_REPOSITORY}/actions/workflows/${BUILD_WORKFLOW}/dispatches")
+          # 204 and nothing else. A 301 is the owner being wrong and does
+          # nothing, while curl without -L still exits 0 and reads as success.
+          if [ "$code" != "204" ]
+          then
+            echo "FAILED to dispatch ${BUILD_WORKFLOW}: HTTP ${code}"
+            echo "The branches are pushed and correct; only the rebuild is"
+            echo "missing. Dispatch ${BUILD_WORKFLOW} on main by hand."
+            exit 1
+          fi
+          echo "dispatched ${BUILD_WORKFLOW}"
