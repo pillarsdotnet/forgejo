@@ -1,0 +1,85 @@
+# Pre-commit hooks for this fork.
+#
+# UPSTREAM OWNS THE LINTING HERE, and that is the whole design of this
+# file. Forgejo ships .golangci.yml, .markdownlint.yaml, .yamllint.yaml,
+# eslint.config.mjs, .spectral.yaml and .semgrep/, all driven by
+# `make lint` and `make checks`. A second copy of any of them would mean
+# two configurations to keep in step and two verdicts to reconcile, so
+# this file adds only what the estate requires of every repository and
+# what upstream's Makefile cannot do per-commit.
+#
+# NOTHING HERE REFORMATS A FILE THIS FORK DID NOT WRITE. The obvious
+# additions -- trailing-whitespace and end-of-file-fixer -- are left out
+# deliberately. pre-commit acts on staged files, so either would only
+# ever touch a file this fork is already changing, and that is exactly
+# the problem: every incidental fix lands in the diff against upstream
+# and has to be reconciled at the next rebase, forever, for nothing.
+# `make lint-editorconfig` is upstream's own answer and runs in its CI.
+#
+# Setup:   pre-commit install        (installs the git hook)
+# Run all: pre-commit run --all-files
+# Bump:    pre-commit autoupdate     (then re-pin by commit, see below)
+
+default_install_hook_types:
+  - pre-commit
+  - commit-msg
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    # Pinned by COMMIT, not by the tag v6.0.0, which is what that tag
+    # pointed at on 2026-12-10. pre-commit clones this rev and runs its
+    # code, in CI as well as locally, and a tag can be moved by whoever
+    # controls the upstream repository. Bump by resolving the new tag:
+    #   git ls-remote https://github.com/pre-commit/pre-commit-hooks 'refs/tags/<tag>^{}'
+    rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c
+    hooks:
+      # THE ONE THAT EARNS ITS KEEP IN A FORK. This tree is rebased onto
+      # upstream's tip and carries thirteen commits of its own, so a
+      # half-resolved conflict is the realistic way to break it. Checked
+      # before adding: no file in the tree legitimately contains a
+      # conflict marker, so this can only fire on a real mistake.
+      - id: check-merge-conflict
+      - id: check-yaml
+        # --unsafe checks syntax without constructing tags, which is what
+        # the rest of the estate uses and costs nothing here.
+        args: [--unsafe]
+
+  - repo: https://github.com/alessandrojcm/commitlint-pre-commit-hook
+    # Pinned by COMMIT, not by the tag v9.27.0, which is what that tag
+    # pointed at on 2026-12-10. Bump by resolving the new tag:
+    #   git ls-remote https://github.com/alessandrojcm/commitlint-pre-commit-hook 'refs/tags/<tag>^{}'
+    rev: 1f1ac45c93d1c2ce36b71330252c489a5f4f2724
+    hooks:
+      # Upstream's own convention is conventional commits already -- its
+      # history reads fix(), feat(), chore() -- so this agrees with the
+      # project rather than imposing on it. It runs at commit-msg, so a
+      # rebase replaying upstream's commits never sees it.
+      - id: commitlint
+        stages: [commit-msg]
+        additional_dependencies:
+          - "@commitlint/config-conventional"
+
+  - repo: local
+    hooks:
+      # UPSTREAM'S OWN FORMATTER, called through upstream's own target,
+      # because what it produces is not plain gofmt. `make fmt` runs
+      # build/code-batch-process.go, which groups imports Forgejo's way,
+      # rewrites interface{} to any, and then applies gofumpt -extra at
+      # the version the Makefile pins. Reimplementing any of that here
+      # would drift from the gate that actually decides in CI.
+      #
+      # MEASURED 2026-12-30: 30 seconds warm, and a NO-OP on this tree,
+      # both ours and upstream's. So it cannot fail on anything but a
+      # change made since, which is what a pre-commit hook is for.
+      #
+      # It takes no file list -- the target collects its own files -- so
+      # pass_filenames is off and `types: [go]` is doing the real work:
+      # the 30 seconds is spent only when a Go file is staged, and a
+      # commit touching templates or workflows alone skips it.
+      - id: gitea-fmt-check
+        name: gitea-fmt (upstream's own formatter)
+        entry: make fmt-check
+        language: system
+        types: [go]
+        pass_filenames: false
+        require_serial: true
