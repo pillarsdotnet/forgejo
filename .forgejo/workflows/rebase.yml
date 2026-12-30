@@ -1,0 +1,85 @@
+# Keep this fork sitting on upstream. TWO BRANCHES, NOT THREE: this repository
+# carries main and upstream and no mirror, because it reaches GitHub through
+# the forge's own push mirror rather than through mirror.yml, so there is no
+# code-only branch to replay. main is therefore rebased straight onto upstream
+# instead of being rebuilt on top of a moved mirror.
+#
+# It follows v17.0/forgejo, NOT the development branch. Measured against the
+# development line the fork reads 95 ahead and 441 behind, which is comparing
+# against something main was never based on; against v17.0/forgejo it is a
+# handful of commits either way and matches the deployed build. The upstream
+# branch does copy the development line, so it is not main's base and must not
+# be read as the rebase target -- this job pushes the followed branch to
+# refs/heads/upstream itself.
+#
+# Dispatch or the weekly schedule, never a push. This job writes the branches
+# it would otherwise trigger on.
+#
+# A conflict aborts and reports. Expect one the first time upstream implements
+# something this fork carries its own version of: that happened on 2026-12-22
+# with ssh-mldsa44-ed25519 key parsing, where upstream returns 512 and the
+# fork returned 256, and resolving it meant taking one side whole. That is a
+# decision for a person, which is why this stops rather than guessing.
+name: Rebase on upstream
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "57 5 * * 1"
+
+jobs:
+  rebase:
+    runs-on: docker
+    env:
+      UPSTREAM_URL: "https://codeberg.org/forgejo/forgejo.git"
+      UPSTREAM_BRANCH: "v17.0/forgejo"
+      FORGEJO_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Clone this repository
+        run: |
+          git clone \
+            "https://${GITHUB_ACTOR}:${FORGEJO_TOKEN}@${GITHUB_SERVER_URL#https://}/${GITHUB_REPOSITORY}.git" src
+          cd src
+          git config --global --add safe.directory "$PWD"
+          git config user.name "Rebase workflow"
+          git config user.email "pillarsdotnet@gmail.com"
+          git fetch -q origin main
+          # The lease for the final push: the tip this job actually read, so a
+          # branch that moved while the job queued rejects the push instead of
+          # having its commits discarded.
+          git rev-parse origin/main > ../main.base
+      - name: Fetch upstream onto the upstream branch
+        working-directory: src
+        run: |
+          git remote add upstream "$UPSTREAM_URL"
+          git fetch --no-tags upstream "$UPSTREAM_BRANCH"
+          git push origin "FETCH_HEAD:refs/heads/upstream"
+      - name: Replay main onto upstream
+        working-directory: src
+        run: |
+          if git merge-base --is-ancestor FETCH_HEAD origin/main; then
+            echo "main already holds $(git rev-parse --short FETCH_HEAD)."
+            touch ../skip
+            exit 0
+          fi
+          git checkout -q -B main origin/main
+          if ! GIT_EDITOR=true git rebase --rebase-merges FETCH_HEAD; then
+            # Plain echo as well as the workflow command: the runner CONSUMES
+            # ::error:: rather than echoing it, so a job whose only output is
+            # one of those fails with an empty log.
+            echo "CONFLICT: replay of main onto upstream/$UPSTREAM_BRANCH failed in:"
+            echo "::error::replay of main onto upstream/$UPSTREAM_BRANCH conflicts in:"
+            git diff --name-only --diff-filter=U | sed 's/^/  /'
+            git rebase --abort
+            exit 1
+          fi
+      - name: Push main
+        working-directory: src
+        run: |
+          if [ -f ../skip ]; then
+            echo "nothing to push."
+            exit 0
+          fi
+          git push --atomic \
+            --force-with-lease="main:$(cat ../main.base)" \
+            origin "main:refs/heads/main"
