@@ -17,6 +17,7 @@ import (
 	user_model "forgejo.org/models/user"
 	"forgejo.org/modules/container"
 	"forgejo.org/modules/setting"
+	"forgejo.org/modules/test"
 	"forgejo.org/modules/timeutil"
 	"forgejo.org/modules/util"
 	"forgejo.org/tests/forgery"
@@ -524,5 +525,170 @@ jobs:
 		assert.Equal(t, startDate2.UTC(), job2.Started.AsTime().UTC())
 		assert.Equal(t, endDate2.UTC(), job2.Stopped.AsTime().UTC())
 		assert.Equal(t, 25*time.Second, job2.Duration())
+	})
+}
+
+// THE FETCH-TASK HOLD. With [actions].FETCH_TASK_WAIT_TIMEOUT set, FetchTask
+// does not answer "nothing to do" at once: it subscribes to the tasks-version
+// scopes the runner polls on and holds the request until a job appears or the
+// wait expires. The three tests below cover what that contract promises -- a
+// zero wait changes nothing, a set wait really holds, and a job that appears
+// during a hold is handed over rather than waiting for the runner's next
+// poll, which is the whole point of the patch.
+//
+// They assert on elapsed time, which is why the bounds are loose: each one
+// only has to tell a held request from an unheld one, and those differ by
+// seconds rather than by milliseconds.
+
+// A workflow that no push can trigger, so a runner has nothing to fetch and
+// every fetch takes the empty path.
+const fetchTaskNoAutomaticRun = `
+on:
+  workflow_dispatch:
+jobs:
+  manual:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo nothing here runs by itself
+`
+
+func TestActionFetchTask_NoHoldWhenTheWaitIsZero(t *testing.T) {
+	if !setting.Database.Type.IsSQLite3() {
+		// mock repo runner only supported on SQLite testing
+		t.Skip()
+	}
+
+	defer test.MockVariableValue(&setting.Actions.FetchTaskWaitTimeout, 0)()
+	defer test.MockVariableValue(&setting.Actions.FetchTaskPreferenceDelay, 0)()
+
+	onApplicationRun(t, func(t *testing.T, u *url.URL) {
+		user2 := unittest.AssertExistsAndLoadBean(t, &user_model.User{ID: 2})
+		repo := createFetchTaskTestRepository(t, user2, "manual.yml", fetchTaskNoAutomaticRun)
+
+		runner := newMockRunner()
+		runner.registerAsRepoRunner(t, user2.Name, repo.Name, "mock-runner", []string{"ubuntu-latest"})
+
+		started := time.Now()
+		task := runner.maybeFetchTask(t)
+		elapsed := time.Since(started)
+
+		assert.Nil(t, task, "there is no job to fetch")
+		// AN UNPATCHED FORGEJO ANSWERS HERE IN MILLISECONDS and so does a
+		// patched one with the wait at zero. A second is far longer than the
+		// round trip and far shorter than any wait a test sets.
+		assert.Less(t, elapsed, time.Second,
+			"a zero wait must answer at once, took %s", elapsed)
+	})
+}
+
+func TestActionFetchTask_HoldsUntilTheWaitExpires(t *testing.T) {
+	if !setting.Database.Type.IsSQLite3() {
+		// mock repo runner only supported on SQLite testing
+		t.Skip()
+	}
+
+	const wait = 2 * time.Second
+
+	defer test.MockVariableValue(&setting.Actions.FetchTaskWaitTimeout, wait)()
+	defer test.MockVariableValue(&setting.Actions.FetchTaskPreferenceDelay, 0)()
+
+	onApplicationRun(t, func(t *testing.T, u *url.URL) {
+		user2 := unittest.AssertExistsAndLoadBean(t, &user_model.User{ID: 2})
+		repo := createFetchTaskTestRepository(t, user2, "manual.yml", fetchTaskNoAutomaticRun)
+
+		runner := newMockRunner()
+		runner.registerAsRepoRunner(t, user2.Name, repo.Name, "mock-runner", []string{"ubuntu-latest"})
+
+		started := time.Now()
+		task := runner.maybeFetchTask(t)
+		elapsed := time.Since(started)
+
+		assert.Nil(t, task, "there is no job to fetch")
+		// THE LOWER BOUND IS WHAT THIS TEST IS FOR: without the hold the
+		// answer comes back immediately, so anything near the wait proves
+		// the request was held. It is three quarters of the wait rather than
+		// the whole of it because the deadline is taken before the first
+		// query, so the answer is due marginally before the wait elapses.
+		assert.GreaterOrEqual(t, elapsed, wait*3/4,
+			"an idle fetch must be held for about the wait, took %s", elapsed)
+		// AND THE UPPER BOUND CATCHES A HOLD THAT NEVER LETS GO, which would
+		// otherwise show up as a runner that has stopped polling.
+		assert.Less(t, elapsed, wait*4,
+			"the hold must expire on its own, took %s", elapsed)
+	})
+}
+
+func TestActionFetchTask_HoldEndsWhenAJobAppears(t *testing.T) {
+	if !setting.Database.Type.IsSQLite3() {
+		// mock repo runner only supported on SQLite testing
+		t.Skip()
+	}
+
+	// LONG ENOUGH THAT EXPIRY CANNOT BE MISTAKEN FOR A WAKE. The test asserts
+	// the held fetch answers in a small fraction of this, so a hold that
+	// ignored the new job and simply timed out would fail rather than pass
+	// slowly.
+	const wait = 30 * time.Second
+
+	defer test.MockVariableValue(&setting.Actions.FetchTaskWaitTimeout, wait)()
+	defer test.MockVariableValue(&setting.Actions.FetchTaskPreferenceDelay, 0)()
+
+	onApplicationRun(t, func(t *testing.T, u *url.URL) {
+		user2 := unittest.AssertExistsAndLoadBean(t, &user_model.User{ID: 2})
+
+		// TWO JOBS, THE SECOND BLOCKED ON THE FIRST, which is how this test
+		// gets a job to appear partway through a hold without reaching past
+		// the API a runner really uses: finishing job1 is what unblocks job2
+		// and moves the tasks version the hold is subscribed to.
+		repo := createFetchTaskTestRepository(t, user2, "chain.yml", `
+on:
+  push:
+jobs:
+  job1:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo first
+  job2:
+    needs: job1
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo second
+`)
+
+		worker := newMockRunner()
+		worker.registerAsRepoRunner(t, user2.Name, repo.Name, "mock-worker", []string{"ubuntu-latest"})
+
+		first := worker.fetchTask(t)
+		require.NotNil(t, first)
+		assert.Contains(t, string(first.GetWorkflowPayload()), "name: job1")
+
+		waiter := newMockRunner()
+		waiter.registerAsRepoRunner(t, user2.Name, repo.Name, "mock-waiter", []string{"ubuntu-latest"})
+
+		var (
+			held     *runnerv1.Task
+			elapsed  time.Duration
+			finished sync.WaitGroup
+		)
+		finished.Add(1)
+		go func() {
+			defer finished.Done()
+			started := time.Now()
+			held = waiter.maybeFetchTask(t)
+			elapsed = time.Since(started)
+		}()
+
+		// Let the fetch above reach the server and settle into its hold
+		// before anything unblocks job2, so what the test measures really is
+		// a wake rather than a job that was already there.
+		time.Sleep(time.Second)
+		worker.succeedAtTask(t, first)
+
+		finished.Wait()
+
+		require.NotNil(t, held, "the held fetch must be handed job2")
+		assert.Contains(t, string(held.GetWorkflowPayload()), "name: job2")
+		assert.Less(t, elapsed, wait/3,
+			"the hold must end when the job appears, not when the wait expires, took %s", elapsed)
 	})
 }
