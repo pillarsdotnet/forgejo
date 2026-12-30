@@ -7,10 +7,14 @@
 # It follows v17.0/forgejo, NOT the development branch. Measured against the
 # development line the fork reads 95 ahead and 441 behind, which is comparing
 # against something main was never based on; against v17.0/forgejo it is a
-# handful of commits either way and matches the deployed build. The upstream
-# branch does copy the development line, so it is not main's base and must not
-# be read as the rebase target -- this job pushes the followed branch to
-# refs/heads/upstream itself.
+# handful of commits either way and matches the deployed build.
+#
+# SO THE FOLLOWED LINE GETS ITS OWN BRANCH, upstream-v17.0, and the existing
+# upstream branch is left alone. upstream here is a reference copy of the
+# DEVELOPMENT line, which is a different history: pushing v17.0/forgejo over
+# it is a non-fast-forward, and the first run of this workflow failed exactly
+# that way. Forcing it would both break the rule against force-pushing a
+# branch that exists on the remote and throw away the reference.
 #
 # Dispatch or the weekly schedule, never a push. This job writes the branches
 # it would otherwise trigger on.
@@ -48,12 +52,14 @@ jobs:
           # branch that moved while the job queued rejects the push instead of
           # having its commits discarded.
           git rev-parse origin/main > ../main.base
-      - name: Fetch upstream onto the upstream branch
+      - name: Fetch upstream onto its own branch
         working-directory: src
         run: |
           git remote add upstream "$UPSTREAM_URL"
           git fetch --no-tags upstream "$UPSTREAM_BRANCH"
-          git push origin "FETCH_HEAD:refs/heads/upstream"
+          # NOT refs/heads/upstream: that branch copies the development line
+          # and this is v17.0, so the push would be a non-fast-forward.
+          git push origin "FETCH_HEAD:refs/heads/upstream-v17.0"
       - name: Replay main onto upstream
         working-directory: src
         run: |
